@@ -121,6 +121,25 @@ export async function renderReport(host: HTMLElement): Promise<void> {
   const bpr = rnd?.['BPR'];
 
   body.innerHTML = `
+    <section class="section reveal" id="problem">
+      <div class="section__head">
+        <div class="section__kicker">The problem</div>
+        <h2>Recommenders give reasons, and nobody checks them</h2>
+      </div>
+      <p class="lede">
+        "Because you played Counter-Strike" is a claim about cause. It can be tested: take
+        Counter-Strike out of the player's history, refit, and see whether the recommendation
+        survives. Almost nobody runs that test. The accuracy numbers have a similar blind spot.
+        Scored against 99 random games instead of all 2,758, this project's own first version
+        looked roughly four times better than it was.
+      </p>
+      <div class="note note--accent">
+        <strong>Who this is for.</strong> Players choosing what to play next, and anyone who has
+        to decide whether a recommender's scores and explanations deserve trust. The rest of this
+        page is the second job done in the open.
+      </div>
+    </section>
+
     <section class="section reveal" id="finding">
       <div class="section__head">
         <div class="section__kicker">The finding</div>
@@ -254,7 +273,8 @@ export async function renderReport(host: HTMLElement): Promise<void> {
         explanation, Steck-2018 calibration. Figures regenerate from
         <span class="mono">python train.py</span>.
       </p>
-      <p class="footnote">Abinash Prasana Selvanathan</p>
+      <p class="footnote">Abinash Prasana Selvanathan ·
+        <a href="https://github.com/abinashprasana/steam-recommender-xai">Source on GitHub</a></p>
     </footer>`;
 
   // Charts
