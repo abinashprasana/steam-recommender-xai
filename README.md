@@ -46,6 +46,14 @@ The app is deployed on Vercel, running the same Flask API and Vite front end des
 
 ---
 
+## 🎬 Live Demo
+
+[![Open Live App](https://img.shields.io/badge/Open%20Live%20App%20%F0%9F%9A%80-000000?style=for-the-badge&logo=vercel&logoColor=white)](https://steam-recommender-xai-eta.vercel.app/)
+
+The app is deployed on Vercel, running the same Flask API and Vite front end described below. Open it, pick a player under Live Recommendations, and the counterfactual explanations are computed on that request, against the same trained factors the results table reports.
+
+---
+
 ## 📖 What This Project Is
 
 Waypoint recommends Steam games and tells you which games in your own library are holding each recommendation up. It runs seven models through a single evaluation harness so the numbers can actually be compared, and it verifies its own explanations by carrying them out instead of trusting them.
