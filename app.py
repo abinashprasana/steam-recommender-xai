@@ -14,9 +14,9 @@ import hashlib
 import numpy as np
 from flask import Flask, jsonify, request, send_from_directory
 
-from persistence import load_artifacts, artifacts_exist
-from recommender import cold_start_recommend
-from explain import CounterfactualExplainer, render_explanation
+from core.persistence import load_artifacts, artifacts_exist
+from core.recommender import cold_start_recommend
+from core.explain import CounterfactualExplainer, render_explanation
 
 DIST_DIR = os.path.join('frontend', 'dist')
 

@@ -233,7 +233,7 @@ def faithfulness_report(explainer, user_idxs, k=10, max_set=3):
     # samples: the same method scored 52% on one set of 25 users and 64% on
     # another. A bare percentage over a couple of dozen explanations would imply
     # far more precision than the measurement supports.
-    from evaluation import mean_ci
+    from core.evaluation import mean_ci
     mean, ci = mean_ci(rates) if rates else (0.0, 0.0)
     return {
         'n_explanations_checked': len(rates),

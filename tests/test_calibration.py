@@ -6,9 +6,9 @@ import pytest
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
-from calibration import (kl_miscalibration, user_genre_distribution,
+from core.calibration import (kl_miscalibration, user_genre_distribution,
                          list_genre_distribution, calibrated_rerank)
-from explain import refit_user_factor, _rank_of, render_explanation
+from core.explain import refit_user_factor, _rank_of, render_explanation
 
 
 @pytest.fixture

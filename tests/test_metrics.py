@@ -6,8 +6,8 @@ from scipy.sparse import csr_matrix
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
-from evaluation import ndcg_at_k, map_at_k, recall_at_k, hit_rate_at_k, gini
-from baselines import EASE, PopularityRecommender, ItemKNN
+from core.evaluation import ndcg_at_k, map_at_k, recall_at_k, hit_rate_at_k, gini
+from core.baselines import EASE, PopularityRecommender, ItemKNN
 
 
 def test_perfect_ranking_scores_one():

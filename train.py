@@ -12,22 +12,22 @@ import numpy as np
 import matplotlib
 matplotlib.use('Agg')
 import matplotlib.pyplot as plt
-import plotstyle
+from core import plotstyle
 plotstyle.apply()
 from sklearn.model_selection import train_test_split as sk_split
 from sklearn.ensemble import RandomForestClassifier
 
-from data import prepare_data, RANDOM_SEED
-from recommender import BayesianPersonalizedRanking, HybridRecommender
-from recommender_torch import BPRTorch
-from baselines import build_csr, PopularityRecommender, ItemKNN, EASE
-from calibration import CalibratedRecommender, user_genre_distribution, \
+from core.data import prepare_data, RANDOM_SEED
+from core.recommender import BayesianPersonalizedRanking, HybridRecommender
+from core.recommender_torch import BPRTorch
+from core.baselines import build_csr, PopularityRecommender, ItemKNN, EASE
+from core.calibration import CalibratedRecommender, user_genre_distribution, \
     list_genre_distribution, kl_miscalibration, calibrated_rerank
-from evaluation import evaluate_model, mean_ci, select_users
-from explain import CounterfactualExplainer, faithfulness_report, render_explanation
-from persistence import save_artifacts, dump_embedding_projection, ARTIFACT_PATH
-from xai import run_xai
-from bias import run_bias_analysis
+from core.evaluation import evaluate_model, mean_ci, select_users
+from core.explain import CounterfactualExplainer, faithfulness_report, render_explanation
+from core.persistence import save_artifacts, dump_embedding_projection, ARTIFACT_PATH
+from core.xai import run_xai
+from core.bias import run_bias_analysis
 
 SEEDS = [42, 7, 13, 21, 99]
 K = 10

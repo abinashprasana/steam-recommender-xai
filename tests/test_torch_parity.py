@@ -12,10 +12,10 @@ from scipy.sparse import csr_matrix
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
-from recommender import BayesianPersonalizedRanking
+from core.recommender import BayesianPersonalizedRanking
 
 torch = pytest.importorskip("torch")
-from recommender_torch import BPRTorch
+from core.recommender_torch import BPRTorch
 
 
 def planted_csr(n_users=60, n_items=40, seed=0):

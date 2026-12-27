@@ -2,7 +2,7 @@ import os
 import numpy as np
 import pandas as pd
 import matplotlib.pyplot as plt
-import plotstyle
+from core import plotstyle
 plotstyle.apply()
 from collections import Counter
 
