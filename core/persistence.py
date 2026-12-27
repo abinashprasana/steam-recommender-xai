@@ -1,46 +1,80 @@
-"""Save and reload everything needed to score a user without retraining.
+"""Save and load everything the server needs, without pickle.
 
-Until this existed the BPR factors were discarded when train.py exited, so the
-Flask app could never produce a recommendation for anyone -- it could only render
-plots generated during training. Live inference, counterfactual explanation, and
-the interactive routes all depend on this module.
+Two files: model.npz holds arrays and is always read with allow_pickle=False,
+catalog.json holds the text. Neither can run code when opened, and neither
+depends on the scikit-learn or pandas version that trained it. This module
+imports only numpy at load time, so the server does not need the training stack.
 """
 import os
 import json
-import joblib
+
+import numpy as np
 
 ARTIFACT_DIR = 'artifacts'
-ARTIFACT_PATH = os.path.join(ARTIFACT_DIR, 'model.joblib')
+MODEL_FILE = 'model.npz'
+CATALOG_FILE = 'catalog.json'
+FORMAT = 1
 
-def save_artifacts(bpr, bundle, path=ARTIFACT_PATH):
-    """Persist the trained model plus the lookups needed to interpret its output."""
-    os.makedirs(os.path.dirname(path) or '.', exist_ok=True)
-    payload = {
-        'user_factors': bpr.user_factors,
-        'item_factors': bpr.item_factors,
-        'factors': bpr.factors,
-        'games_in_use': bundle.games_in_use,
-        'item_feat_df': bundle.item_feat_df,
-        'feature_cols': bundle.feature_cols,
-        'n_users': bundle.n_users,
-        'n_items': bundle.n_items,
-        'user_enc': bundle.user_enc,
-        'item_enc': bundle.item_enc,
-        'train_by_user': bundle.train_df.groupby('user_idx')['item_idx'].apply(list).to_dict(),
-    }
-    joblib.dump(payload, path, compress=3)
-    return path
 
-def load_artifacts(path=ARTIFACT_PATH):
-    """Load a saved model. Raises FileNotFoundError if train.py has not been run."""
-    if not os.path.exists(path):
-        raise FileNotFoundError(
-            f"No artifacts at {path}. Run 'python train.py' first."
-        )
-    return joblib.load(path)
+def _ragged(lists, n):
+    """{row: [ints]} as (offsets, flat)."""
+    rows = [sorted(set(lists.get(i, ()))) for i in range(n)]
+    offsets = np.cumsum([0] + [len(r) for r in rows], dtype=np.int32)
+    return offsets, np.array([x for r in rows for x in r], dtype=np.int32)
 
-def artifacts_exist(path=ARTIFACT_PATH):
-    return os.path.exists(path)
+
+def save_model(B, topk, prior, liked, known, data, path=ARTIFACT_DIR):
+    """Write the item weights, player libraries and catalogue.
+
+    B is stored as its topk strongest weights per game. Pass the same trimmed
+    matrix to the evaluation, so what is measured is what is served.
+    """
+    os.makedirs(path, exist_ok=True)
+    n_users, n_items = data.n_users, data.n_items
+    rows = np.sort(np.argsort(-np.abs(B), axis=0, kind='stable')[:topk], axis=0)
+    liked_at, liked_items = _ragged(liked, n_users)
+    known_at, known_items = _ragged(known, n_users)
+    np.savez_compressed(
+        os.path.join(path, MODEL_FILE), format=np.int32(FORMAT),
+        weight_rows=rows.astype(np.int32), weights=np.take_along_axis(B, rows, 0).astype(np.float32),
+        prior=np.asarray(prior, dtype=np.float32), user_ids=np.asarray(data.user_ids, dtype=str),
+        liked_at=liked_at, liked_items=liked_items, known_at=known_at, known_items=known_items)
+
+    reviews = data.df.groupby('item_idx')['recommend'].agg(['sum', 'size'])
+    catalog = []
+    for idx, g in data.games.iterrows():
+        price = g['price']
+        if price is not None and not isinstance(price, str):
+            price = None if np.isnan(price) else float(price)
+        catalog.append({
+            'id': str(g['item_id']),
+            'name': g['app_name'] or g['title'] or f'item {idx}',
+            'genres': list(g['genres']),
+            'sentiment': g['sentiment'] or '',
+            'sentiment_score': int(g['sentiment_score']),
+            'price': price,
+            'liked': int(reviews['sum'].get(idx, 0)),
+            'reviews': int(reviews['size'].get(idx, 0)),
+        })
+    with open(os.path.join(path, CATALOG_FILE), 'w', encoding='utf-8', newline='\n') as f:
+        json.dump(catalog, f, ensure_ascii=False, separators=(',', ':'), allow_nan=False)
+
+
+def load_model(path=ARTIFACT_DIR):
+    """Read a saved model. Raises FileNotFoundError if train.py has not been run."""
+    with np.load(os.path.join(path, MODEL_FILE), allow_pickle=False) as z:
+        m = {k: z[k] for k in z.files}
+    if int(m.pop('format')) != FORMAT:
+        raise ValueError('The model file is from a different version. Run python train.py.')
+    with open(os.path.join(path, CATALOG_FILE), encoding='utf-8') as f:
+        m['catalog'] = json.load(f)
+    n = len(m['prior'])
+    if len(m['catalog']) != n:
+        raise ValueError('model.npz and catalog.json are from different runs. Run python train.py.')
+    B = np.zeros((n, n), dtype=np.float32)
+    np.put_along_axis(B, m.pop('weight_rows').astype(np.int64), m.pop('weights'), axis=0)
+    m['B'] = B
+    return m
 
 
 PROJECTION_PATH = os.path.join('static', 'embedding.json')
@@ -56,7 +90,6 @@ def dump_embedding_projection(item_factors, games_in_use, path=PROJECTION_PATH,
     hero orbits, and structure that overlaps in a flat projection separates once
     you can turn it.
     """
-    import numpy as np
     from sklearn.decomposition import PCA
 
     F = np.asarray(item_factors, dtype=np.float64)
@@ -79,7 +112,7 @@ def dump_embedding_projection(item_factors, games_in_use, path=PROJECTION_PATH,
         name = ''
         if idx in games_in_use.index:
             row = games_in_use.loc[idx]
-            name = row.get('app_name') or row.get('title') or ''
+            name = row['app_name'] or row['title'] or ''
         points.append([*(round(float(v), 4) for v in xyz[idx]), name])
 
     edges, phases = _similarity_graph(F, xyz)
@@ -105,7 +138,6 @@ def _similarity_graph(F, xyz, k=4, max_len=0.5):
     Returns a flat index array and a per-edge phase, so pulses sweep outward
     through the graph instead of every edge flashing at once.
     """
-    import numpy as np
     from collections import deque
     from sklearn.neighbors import NearestNeighbors
 

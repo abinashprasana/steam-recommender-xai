@@ -1,10 +1,13 @@
-# Everything needed on top of requirements.txt to train, generate figures,
-# and run the test suite. Not installed by a deployed server -- see
-# requirements.txt for why that split exists.
+# Everything needed to train, draw the figures and run the tests.
 -r requirements.txt
 
-matplotlib
-shap
-lime
-torch
-pytest
+pandas==3.0.2
+scipy==1.17.1
+scikit-learn==1.7.1
+joblib==1.5.3
+tqdm==4.67.3
+matplotlib==3.10.9
+shap==0.51.0
+lime==0.2.0.1
+torch==2.14.0
+pytest==9.1.1

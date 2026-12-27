@@ -1,338 +1,234 @@
 """Flask backend: JSON API plus static host for the built front end.
 
-Previously this rendered Jinja templates around stored PNGs. The UI now lives in
-frontend/ as a Vite bundle; this file's job is to expose the model over JSON and
-serve that bundle. Live inference and counterfactual explanation stay server-side
-because they need the trained factors -- everything here reuses the existing
-modules rather than reimplementing scoring.
+Routing, validation, caching and compression only. What the API answers lives in
+core/serving.py.
 """
-import os
-import io
 import gzip
-import json
 import hashlib
-import numpy as np
-from flask import Flask, jsonify, request, send_from_directory
+import os
+import threading
 
-from core.persistence import load_artifacts, artifacts_exist
-from core.recommender import cold_start_recommend
-from core.explain import CounterfactualExplainer, render_explanation
+from flask import Flask, Response, jsonify, request, send_from_directory
+from werkzeug.exceptions import HTTPException
+from werkzeug.utils import safe_join
 
-DIST_DIR = os.path.join('frontend', 'dist')
+from core.persistence import load_model
+from core.serving import Recommender
 
-# Stars of celestial navigation: the fixed points you take a bearing from, which
-# is the same idea the product is named for. The dataset ships anonymised numeric
-# ids like 111222333444555666888; showing those asks a reader to pick between
-# meaningless digit strings. Each id is mapped to a star deterministically, so the
-# same player is always the same name without inventing or storing anything about
-# them. There are 55 here, and the collision walk below depends on that count
-# being whatever len(NAV_STARS) actually is rather than on a number in a comment.
-NAV_STARS = [
-    'Acamar', 'Achernar', 'Acrux', 'Adhara', 'Aldebaran', 'Alioth', 'Alkaid',
-    'Alnilam', 'Alphard', 'Alphecca', 'Alpheratz', 'Altair', 'Ankaa', 'Antares',
-    'Arcturus', 'Atria', 'Avior', 'Bellatrix', 'Betelgeuse', 'Canopus', 'Capella',
-    'Deneb', 'Denebola', 'Diphda', 'Dubhe', 'Elnath', 'Eltanin', 'Enif',
-    'Fomalhaut', 'Gacrux', 'Gienah', 'Hadar', 'Hamal', 'Kochab', 'Markab',
-    'Menkar', 'Menkent', 'Miaplacidus', 'Mirfak', 'Nunki', 'Peacock', 'Polaris',
-    'Pollux', 'Procyon', 'Rasalhague', 'Regulus', 'Rigel', 'Sabik', 'Schedar',
-    'Shaula', 'Sirius', 'Spica', 'Suhail', 'Vega', 'Zubenelgenubi',
-]
+ROOT = os.path.dirname(os.path.abspath(__file__))
+DIST_DIR = os.path.join(ROOT, 'frontend', 'dist')
+STATIC_DIR = os.path.join(ROOT, 'static')
+RESULTS_FILE = os.path.join(ROOT, 'results.json')
+ARTIFACTS = os.path.join(ROOT, 'artifacts')
 
-
-def star_name(user_id: str) -> str:
-    """Stable pseudonym for a player id. Same id always yields the same star."""
-    h = hashlib.sha1(str(user_id).encode('utf-8')).hexdigest()
-    return NAV_STARS[int(h[:8], 16) % len(NAV_STARS)]
+MAX_RECOMMENDATIONS = 20
+MAX_PICKS = 50
+COMPRESSIBLE = {'application/json', 'application/javascript', 'text/javascript', 'image/svg+xml'}
 
 app = Flask(__name__, static_folder=None)
+app.config['MAX_CONTENT_LENGTH'] = 16 * 1024
 
-_state = {'loaded': False}
-
-# Origins allowed to call the API cross-origin, e.g. a frontend built with
-# VITE_API_BASE pointed at this host and deployed separately (Vercel serving
-# the static bundle, this process serving /api elsewhere). Empty by default:
-# when Flask serves both the API and the bundle from one origin, as it does
-# locally and as api.ts assumes with no base set, no CORS header is needed and
-# none is sent. Set to a comma-separated list, or '*' for local testing only.
+# Origins allowed to call the API cross-origin, comma-separated, or '*' for local
+# testing. Empty by default: when Flask serves both the API and the bundle no CORS
+# header is needed and none is sent.
 _ALLOWED_ORIGINS = [o.strip() for o in os.environ.get('ALLOWED_ORIGIN', '').split(',') if o.strip()]
 
-
-class LoadedRecommender:
-    """Scores users from persisted factors, with no training data in memory."""
-
-    def __init__(self, payload):
-        self.user_factors = np.asarray(payload['user_factors'])
-        self.item_factors = np.asarray(payload['item_factors'])
-        self.n_items = int(payload['n_items'])
-
-    def score_all(self, user_idx):
-        return self.user_factors[user_idx] @ self.item_factors.T
+_recommender = None
+_load_lock = threading.Lock()
 
 
-def get_state():
-    """Load artifacts once, lazily. Missing artifacts are reported, not fatal."""
-    if _state['loaded']:
-        return _state
-    _state['loaded'] = True
-    if not artifacts_exist():
-        _state['error'] = "No trained model found. Run 'python train.py' first."
-        return _state
-
-    payload = load_artifacts()
-    _state['model'] = LoadedRecommender(payload)
-    _state['games'] = payload['games_in_use']
-    _state['train_by_user'] = payload['train_by_user']
-    _state['user_enc'] = payload['user_enc']
-    _state['n_items'] = int(payload['n_items'])
-    _state['explainer'] = CounterfactualExplainer(
-        payload['item_factors'], int(payload['n_items']),
-        payload['train_by_user'], payload['games_in_use'])
-    return _state
+class ModelUnavailable(Exception):
+    pass
 
 
-def game_name(games, idx):
-    if idx in games.index:
-        row = games.loc[idx]
-        return row.get('app_name') or row.get('title') or f'item {idx}'
-    return f'item {idx}'
+def get_recommender():
+    """Load the model on first use.
+
+    Published only once complete, so a request arriving mid-load waits instead of
+    seeing half of it. A failed load is not remembered: the next request retries.
+    """
+    global _recommender
+    if _recommender is None:
+        with _load_lock:
+            if _recommender is None:
+                try:
+                    _recommender = Recommender(load_model(ARTIFACTS))
+                except FileNotFoundError:
+                    raise ModelUnavailable("No trained model found. Run 'python train.py' first.")
+    return _recommender
 
 
-def game_genres(games, idx):
-    if idx in games.index:
-        g = games.loc[idx, 'genres']
-        return list(g) if isinstance(g, (list, tuple)) else []
-    return []
+@app.errorhandler(ModelUnavailable)
+def model_unavailable(err):
+    return jsonify({'error': str(err)}), 503
+
+
+def bad_request(message):
+    return jsonify({'error': message}), 400
+
+
+def parse_count(value):
+    """n as an int within limits, or None if it is not a whole number."""
+    if isinstance(value, bool) or not isinstance(value, (int, str)):
+        return None
+    try:
+        return max(1, min(int(value), MAX_RECOMMENDATIONS))
+    except ValueError:
+        return None
 
 
 # ----------------------------------------------------------------- API
 
+@app.errorhandler(HTTPException)
+def http_error(err):
+    """API clients always get JSON, including for 404, 405 and oversized bodies."""
+    if request.path.startswith('/api/'):
+        return jsonify({'error': err.description}), err.code
+    return err
+
+
 @app.get('/api/results')
 def api_results():
     """The evaluation report written by train.py."""
-    if not os.path.exists('results.json'):
+    if not os.path.isfile(RESULTS_FILE):
         return jsonify({'error': 'results.json missing. Run python train.py.'}), 404
-    with open('results.json', encoding='utf-8') as f:
-        return jsonify(json.load(f))
+    return cached_file(RESULTS_FILE, 'application/json')
 
 
 @app.get('/api/users')
 def api_users():
-    """Sample players, described by what they actually play.
-
-    The raw Steam ids are anonymised digit strings like 111222333444555666888.
-    Asking someone to pick one of those is asking them to choose at random. Each
-    player is labelled here by the genres that dominate their own library, which
-    is information we already hold and which makes the choice mean something.
-    The real id is still returned, so direct lookup keeps working.
-    """
-    st = get_state()
-    if st.get('error'):
-        return jsonify({'error': st['error']}), 503
-
-    tbu, enc, games = st['train_by_user'], st['user_enc'], st['games']
-
-    # Catalogue base rate per genre, computed once. Picking a player's *most
-    # frequent* genre just describes the catalogue: Action sits on most of it, so
-    # every player came out as "Action, Adventure". Ranking by lift over the base
-    # rate surfaces what is actually distinctive about each library instead.
-    base = st.get('genre_base')
-    if base is None:
-        base = {}
-        total = 0
-        for gs in games['genres']:
-            if not isinstance(gs, (list, tuple)):
-                continue
-            total += 1
-            for g in gs:
-                base[g] = base.get(g, 0) + 1
-        base = {g: c / max(total, 1) for g, c in base.items()}
-        st['genre_base'] = base
-
-    picks = [u for u in list(tbu.keys())[:600] if len(tbu[u]) >= 6][:12]
-    out = []
-    used = set()
-    for u in picks:
-        counts, seen = {}, 0
-        for idx in tbu[u]:
-            if idx not in games.index:
-                continue
-            genres = games.loc[idx, 'genres']
-            if not isinstance(genres, (list, tuple)):
-                continue
-            seen += 1
-            for g in genres:
-                counts[g] = counts.get(g, 0) + 1
-
-        # Lift, with a floor on the count so a single oddity does not define a
-        # player, and a floor on the base rate so rare genres do not run away.
-        scored = [
-            (g, (c / max(seen, 1)) / max(base.get(g, 0.01), 0.02))
-            for g, c in counts.items() if c >= 2
-        ] or [(g, c) for g, c in counts.items()]
-        scored.sort(key=lambda kv: -kv[1])
-
-        raw_id = str(enc.inverse_transform([u])[0])
-        # Collisions are possible across 55 stars, so step to the next free one
-        # rather than showing the same name twice in one list.
-        name = star_name(raw_id)
-        if name in used:
-            start = NAV_STARS.index(name)
-            for k in range(1, len(NAV_STARS)):
-                alt = NAV_STARS[(start + k) % len(NAV_STARS)]
-                if alt not in used:
-                    name = alt
-                    break
-        used.add(name)
-
-        out.append({
-            'id': raw_id,
-            'display': name,
-            'taste': ' · '.join(g for g, _ in scored[:2]),
-            'history_size': len(tbu[u]),
-        })
-
-    return jsonify({'users': out})
+    """Sample players, described by what they actually play."""
+    return jsonify({'users': get_recommender().players})
 
 
 @app.get('/api/recommend/<user_id>')
 def api_recommend(user_id):
-    """Top-N for a real user, each with a counterfactual explanation.
+    """Top-n for a player in the dataset, each with its explanation."""
+    n = parse_count(request.args.get('n', '10'))
+    if n is None:
+        return bad_request('n must be a whole number.')
+    body = get_recommender().for_player(user_id, n)
+    if body is None:
+        # The id is not repeated back: the page inserts this message as HTML.
+        return jsonify({'error': 'That player is not in the training data.'}), 404
+    return jsonify(body)
 
-    The explanation names which of the user's own games hold the recommendation
-    up, verified by re-fitting their latent vector without those games.
-    """
-    st = get_state()
-    if st.get('error'):
-        return jsonify({'error': st['error']}), 503
 
-    games, model, tbu, enc = st['games'], st['model'], st['train_by_user'], st['user_enc']
-    try:
-        user_idx = int(enc.transform([user_id])[0])
-    except (ValueError, KeyError):
-        return jsonify({'error': f"User '{user_id}' is not in the training data."}), 404
+@app.post('/api/recommend')
+def api_recommend_from_games():
+    """Top-n for any list of games: {"items": [item_idx, ...], "n": 10}."""
+    body = request.get_json(silent=True)
+    if not isinstance(body, dict):
+        return bad_request('Send a JSON object with an "items" list.')
+    n = parse_count(body.get('n', 10))
+    if n is None:
+        return bad_request('n must be a whole number.')
+    items = body.get('items')
+    if not isinstance(items, list) or not 1 <= len(items) <= MAX_PICKS:
+        return bad_request(f'items must list between 1 and {MAX_PICKS} games.')
+    rec = get_recommender()
+    if not all(type(i) is int and 0 <= i < len(rec.catalog) for i in items):
+        return bad_request('items must be item_idx values from /api/games.')
+    return jsonify(rec.for_games(items, n))
 
-    n = max(1, min(int(request.args.get('n', 10)), 20))
-    seen = set(tbu.get(user_idx, []))
-    scores = model.score_all(user_idx).copy()
-    if seen:
-        scores[list(seen)] = -np.inf
-    top = [int(i) for i in np.argsort(-scores)[:n]]
 
-    explainer = st['explainer']
-    out = []
-    for item in top:
-        loo = explainer.leave_one_out(user_idx, target_item=item, top_n=3)
-        influences = []
-        if loo:
-            for d in loo['influences']:
-                if d['rank_delta'] > 0:
-                    influences.append({'name': d['name'],
-                                       'rank_delta': int(d['rank_delta']),
-                                       'score_delta': float(d['score_delta'])})
-        out.append({
-            'item_idx': item,
-            'name': game_name(games, item),
-            'genres': game_genres(games, item),
-            'explanation': render_explanation(loo) if loo else
-                           'Not enough history to explain this recommendation.',
-            'influences': influences,
-        })
-
-    return jsonify({
-        'user_id': user_id,
-        'display': star_name(user_id),
-        'history': [{'idx': int(i), 'name': game_name(games, i)} for i in sorted(seen)],
-        'recommendations': out,
-    })
+@app.get('/api/games')
+def api_games():
+    """Search the catalogue by name."""
+    q = request.args.get('q', '').strip()
+    if not q:
+        return bad_request('Give a search term in q.')
+    return jsonify({'games': get_recommender().search(q)})
 
 
 @app.get('/api/cold-start')
 def api_cold_start():
-    """Genre-filtered, sentiment-ranked picks for a user with no history."""
-    st = get_state()
-    if st.get('error'):
-        return jsonify({'error': st['error']}), 503
-
-    games_df = st['games']
-    all_genres = sorted({g for gs in games_df['genres']
-                         if isinstance(gs, (list, tuple)) for g in gs})
+    """Best-reviewed games in the chosen genres, for a player with no history."""
+    rec = get_recommender()
     selected = request.args.getlist('genre')
     if not selected:
-        return jsonify({'available_genres': all_genres, 'games': []})
-
-    top = cold_start_recommend(games_df, selected, n=12)
-    if top is None or top.empty:
-        return jsonify({'available_genres': all_genres, 'games': [],
+        return jsonify({'available_genres': rec.genres, 'games': []})
+    games = rec.cold_start(selected)
+    if not games:
+        return jsonify({'available_genres': rec.genres, 'games': [],
                         'message': 'No games matched those genres.'})
-
-    return jsonify({
-        'available_genres': all_genres,
-        'selected': selected,
-        'games': [{'name': r['app_name'], 'genres': list(r['genres']),
-                   'sentiment': r['sentiment'], 'price': r['price']}
-                  for _, r in top.iterrows()],
-    })
+    return jsonify({'available_genres': rec.genres, 'selected': selected, 'games': games})
 
 
-# ------------------------------------------------- static assets + SPA
+# ------------------------------------------------- static files + SPA
+
+_files = {}
+
+
+def cached_file(path, mimetype, max_age=0):
+    """A text file, compressed once and kept in memory until it changes on disk."""
+    stat = os.stat(path)
+    key = (stat.st_mtime_ns, stat.st_size)
+    entry = _files.get(path)
+    if entry is None or entry[0] != key:
+        with open(path, 'rb') as f:
+            raw = f.read()
+        entry = _files[path] = (key, raw, gzip.compress(raw, 6, mtime=0), hashlib.sha1(raw).hexdigest())
+    _, raw, packed, digest = entry
+
+    use_gzip = 'gzip' in request.accept_encodings
+    resp = Response(packed if use_gzip else raw, mimetype=mimetype)
+    if use_gzip:
+        resp.headers['Content-Encoding'] = 'gzip'
+    resp.vary.add('Accept-Encoding')
+    resp.set_etag(digest + ('-gz' if use_gzip else ''))
+    resp.cache_control.public = True
+    if max_age:
+        resp.cache_control.max_age = max_age
+    else:
+        resp.cache_control.no_cache = True      # keep a copy, but check it is current
+    return resp.make_conditional(request)
+
+
+def serve_file(folder, name, max_age=0):
+    resp = send_from_directory(folder, name, max_age=max_age or None)
+    if resp.status_code == 200 and (resp.mimetype.startswith('text/') or resp.mimetype in COMPRESSIBLE):
+        resp.close()
+        return cached_file(safe_join(folder, name), resp.mimetype, max_age)
+    return resp
+
 
 @app.after_request
 def cors(resp):
-    """Allow a separately hosted frontend to call this API.
-
-    A no-op unless ALLOWED_ORIGIN is set, so single-origin deployments -- the
-    default, Flask serving its own bundle -- are unaffected.
-    """
+    """Allow a separately hosted front end. A no-op unless ALLOWED_ORIGIN is set."""
     if not _ALLOWED_ORIGINS:
         return resp
     origin = request.headers.get('Origin', '')
     if origin and (origin in _ALLOWED_ORIGINS or '*' in _ALLOWED_ORIGINS):
         resp.headers['Access-Control-Allow-Origin'] = origin
-        resp.headers.add('Vary', 'Origin')
+        resp.headers['Access-Control-Allow-Headers'] = 'Content-Type'
+        resp.vary.add('Origin')
     return resp
 
 
 @app.after_request
-def compress(resp):
-    """Gzip text responses.
-
-    The embedding file is 221.8KB of JSON and Flask ships it uncompressed by
-    default; gzipped it is roughly 78KB. Measured rather than assumed, and it is
-    the single largest asset on the page.
-    """
-    accept = request.headers.get('Accept-Encoding', '')
-    ctype = (resp.mimetype or '')
-    if ('gzip' not in accept.lower()
-            or resp.status_code < 200 or resp.status_code >= 300
-            or 'Content-Encoding' in resp.headers
-            or not (ctype.startswith('text/') or ctype in
-                    ('application/json', 'application/javascript', 'image/svg+xml'))):
+def compress_json(resp):
+    """Gzip API answers. Files are handled by cached_file."""
+    if (resp.mimetype != 'application/json' or resp.status_code != 200 or resp.direct_passthrough
+            or 'Content-Encoding' in resp.headers or 'gzip' not in request.accept_encodings):
         return resp
-
-    # send_from_directory streams with direct_passthrough set, and get_data()
-    # raises on those. Static files are exactly what needs compressing here, so
-    # take them off the file wrapper rather than skipping them.
-    if resp.direct_passthrough:
-        resp.direct_passthrough = False
-
     data = resp.get_data()
-    if len(data) < 1024:            # below this the header costs more than it saves
-        return resp
-
-    buf = io.BytesIO()
-    with gzip.GzipFile(fileobj=buf, mode='wb', compresslevel=6) as gz:
-        gz.write(data)
-    resp.set_data(buf.getvalue())
-    resp.headers['Content-Encoding'] = 'gzip'
-    resp.headers['Content-Length'] = str(len(resp.get_data()))
-    resp.headers.add('Vary', 'Accept-Encoding')
+    if len(data) >= 1024:            # below this the header costs more than it saves
+        resp.set_data(gzip.compress(data, 6))
+        resp.headers['Content-Encoding'] = 'gzip'
+        resp.vary.add('Accept-Encoding')
     return resp
 
 
 @app.get('/static/<path:filename>')
-def legacy_static(filename):
-    """Generated figures and the embedding projection still live in static/."""
-    return send_from_directory('static', filename)
+def generated_static(filename):
+    """Figures and the embedding projection written by train.py."""
+    return serve_file(STATIC_DIR, filename)
+
+
+@app.get('/api/<path:_>')
+def unknown_api(_):
+    return jsonify({'error': 'No such endpoint.'}), 404
 
 
 @app.get('/')
@@ -345,10 +241,11 @@ def spa(path=''):
             "<p>Run <code>npm install &amp;&amp; npm run build</code> in <code>frontend/</code>.</p>",
             503,
         )
-    candidate = os.path.join(DIST_DIR, path)
-    if path and os.path.isfile(candidate):
-        return send_from_directory(DIST_DIR, path)
-    return send_from_directory(DIST_DIR, 'index.html')
+    candidate = safe_join(DIST_DIR, path) if path else None
+    if candidate and os.path.isfile(candidate):
+        # Vite puts a content hash in these names, so they never change in place.
+        return serve_file(DIST_DIR, path, 31536000 if path.startswith('assets/') else 0)
+    return serve_file(DIST_DIR, 'index.html')
 
 
 if __name__ == '__main__':
