@@ -22,6 +22,7 @@ interface Options {
   onHover(item: number | null, x: number, y: number): void;
   onPick(item: number): void;
   labels: HTMLElement;
+  onTurn?(yaw: number): void;
   still: boolean;                                                   // reduced motion
 }
 
@@ -315,12 +316,16 @@ export class World {
       const top = label.kind === 'giant' ? peakHeight(this.map.likes[i]) + 1.6
         : label.kind === 'beacon' ? -0.4 : label.kind === 'place' ? 8.6 : 2.5;
       v.set(this.x[i], (label.kind === 'giant' ? 0 : this.h[i]) + top, this.z[i]).project(this.camera);
-      const px = (v.x * 0.5 + 0.5) * this.W, py = (0.5 - v.y * 0.5) * this.H;
       const w = el.offsetWidth || label.text.length * 7, h = el.offsetHeight || 18;
+      const py = (0.5 - v.y * 0.5) * this.H;
+      let px = (v.x * 0.5 + 0.5) * this.W;
+      // What the reader asked about stays readable at the edge; scenery does not need to.
+      const own = label.kind === 'place' || label.kind === 'beacon', left = this.free.x * this.W;
+      if (own && px > left - 60 && px < this.W + 20) px = Math.min(this.W - w / 2 - 6, Math.max(left + w / 2 + 6, px));
       const y = label.kind === 'beacon' ? py + 4 : py - h;
       const box = [px - w / 2 - 3, y - 2, px + w / 2 + 3, y + h + 2];
       const fade = label.kind === 'place' ? this.placeFade.get(i)?.now ?? 0 : label.kind === 'beacon' ? this.beaconFade.get(i)?.now ?? 0 : 1;
-      const off = px < 0 || px > this.W || py < 20 || py > this.H || fade < 0.6
+      const off = px - w / 2 < left - (own ? 1 : 0) || px > this.W || py < 20 || py > this.H || fade < 0.6
         || (label.kind === 'giant' && busy && this.map.likes[i] < 420)
         || taken.some(t => box[0] < t[2] && box[2] > t[0] && box[1] < t[3] && box[3] > t[1]);
       el.style.opacity = off ? '0' : '1';
@@ -401,7 +406,7 @@ export class World {
     if (!items.length) return this.frameAll();
     const xs = items.map(i => this.x[i]), zs = items.map(i => this.z[i]);
     const [x0, x1, z0, z1] = [Math.min(...xs), Math.max(...xs), Math.min(...zs), Math.max(...zs)];
-    this.moveTo((x0 + x1) / 2, (z0 + z1) / 2, this.fit(Math.max(x1 - x0, 24) + 18, Math.max(z1 - z0, 16) + 24));
+    this.moveTo((x0 + x1) / 2, (z0 + z1) / 2, this.fit(Math.max(x1 - x0, 42) + 18, Math.max(z1 - z0, 28) + 24));
   }
 
   private fit(w: number, d: number): number {
@@ -456,6 +461,7 @@ export class World {
     size.observe(c);
     const seen = new IntersectionObserver(es => { this.visible = es[es.length - 1].isIntersecting; if (this.visible) this.wake(); });
     seen.observe(c);
+    on(c, 'webglcontextrestored', () => this.wake());
     on(document, 'visibilitychange', () => { if (!document.hidden) this.wake(); });
     this.cleanup.push(() => size.disconnect(), () => seen.disconnect());
   }
@@ -523,6 +529,7 @@ export class World {
     for (const g of Object.values(this.look)) busy = g.step(dt) || busy;
     busy = this.advance(dt) || busy;
     this.aim();
+    this.opt.onTurn?.(this.look.yaw.x);
     this.writeActors();
     if (busy || this.clock === 0) this.writeFog();
     this.uniforms.uTime.value = this.clock;

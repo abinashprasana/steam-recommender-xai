@@ -160,11 +160,11 @@ def test_unknown_endpoint_is_json_not_the_page(client):
 
 
 def test_text_is_compressed_and_revalidated(client):
-    plain = client.get('/static/embedding.json')
-    packed = client.get('/static/embedding.json', headers={'Accept-Encoding': 'gzip'})
+    plain = client.get('/static/map.json')
+    packed = client.get('/static/map.json', headers={'Accept-Encoding': 'gzip'})
     assert packed.headers['Content-Encoding'] == 'gzip' and 'Accept-Encoding' in packed.headers['Vary']
     assert gzip.decompress(packed.data) == plain.data
-    again = client.get('/static/embedding.json', headers={'Accept-Encoding': 'gzip',
+    again = client.get('/static/map.json', headers={'Accept-Encoding': 'gzip',
                                                           'If-None-Match': packed.headers['ETag']})
     assert again.status_code == 304 and not again.data
 

@@ -1,21 +1,41 @@
-import { get } from '../lib/api';
-import { reducedMotion } from '../lib/motion';
+import type { Page } from '../main';
 import { loadMap, type MapData } from '../world/data';
-import type { World } from '../world/world';
-import { h } from './dom';
+import type { View, World } from '../world/world';
+import { h, list } from './dom';
+import { icon, key } from './icons';
+import { bestOf, library, players, recommend, type Region } from './net';
+import { mountStory } from './story';
 import type { Answer, Rec } from './types';
 import { change, price, reason } from './words';
 
+const reducedMotion = () => matchMedia('(prefers-reduced-motion: reduce)').matches;
+
+/** Three ways in, one address each. */
+export type Way = 'games' | 'region' | 'player';
+export const PATHS: Record<Way, string> = { games: '/', region: '/new-player', player: '/recommend' };
+
 const COVER = (id: string) => `https://cdn.cloudflare.steamstatic.com/steam/apps/${id}/header.jpg`;
+/** Set to false to show no Steam artwork; the region prints take its place. */
+const STEAM_COVERS = true;
 // Portal 2, Terraria, Counter-Strike: GO, Civilization V, Rocket League, Undertale, Fallout: New Vegas, PAYDAY 2
 const STARTERS = ['620', '105600', '730', '8930', '252950', '391540', '22380', '218620'];
 const FIRST = 5, MORE = 10, MAX = 20;
 
-export async function mountMapPage(host: HTMLElement): Promise<() => void> {
+export const slug = (region: string) => region.toLowerCase().replace(/\W+/g, '-');
+
+export async function mountMapPage(host: HTMLElement, way: Way): Promise<Page> {
   /** Every chosen game, in order, and whether its beacon is lit. */
   const picks = new Map<number, boolean>();
-  let map: MapData | null = null, world: World | null = null;
-  let answer: Answer | null = null, showing = FIRST, asked = 0;
+  /** Games a sample player already knows and did not like. Never suggested. */
+  let known: number[] = [];
+  const regions = new Set<string>();
+  let map!: MapData, world: World | null = null, ended = false;
+  let answer: Answer | null = null, best: Region[] = [], showing = FIRST, asked = 0, withGiants = false;
+  let telling = false;                                  // the story has the map
+
+  const lit = () => [...picks].filter(([, on]) => on).map(([k]) => k);
+
+  /* ----------------------------------------------------------- the page */
 
   const canvas = h('canvas', { class: 'world__canvas', 'aria-hidden': 'true' });
   const labels = h('div', { class: 'world__labels', 'aria-hidden': 'true' });
@@ -25,144 +45,221 @@ export async function mountMapPage(host: HTMLElement): Promise<() => void> {
   const beacons = h('ul', { class: 'beacons' });
   const found = h('ul', { class: 'found', id: 'found', role: 'listbox', 'aria-label': 'Matching games', hidden: true });
   const search = h('input', {
-    class: 'search__box', id: 'search', type: 'text', autocomplete: 'off', placeholder: 'Search 2,610 games', role: 'combobox',
+    class: 'search__box', id: 'search', type: 'text', autocomplete: 'off', placeholder: 'Portal, Civilization, FTL…', role: 'combobox',
     'aria-expanded': 'false', 'aria-controls': 'found', 'aria-autocomplete': 'list',
   });
-  const cards = h('ul', { class: 'cards' });
-  const shelfTitle = h('h2', { class: 'shelf__title' });
+  const searchField = h('div', { class: 'search' },
+    h('label', { class: 'search__label', for: 'search' }, 'Find a game you like'), search, found);
+  const chooser = h('div', { class: 'chooser', hidden: true });
+  const cards = h('ol', { class: 'cards' });
+  const shelfTitle = h('h2', { class: 'shelf__title' }, 'Out of the fog');
   const giantsRow = h('p', { class: 'shelf__giants' });
-  const more = h('button', { class: 'btn btn--quiet', type: 'button', onclick: () => { showing = showing === FIRST ? MORE : FIRST; void ask(null); } });
+  const more = h('button', { class: 'btn btn--small', type: 'button', onclick: () => { showing = showing === FIRST ? MORE : FIRST; void ask(null); } });
+  const giantsBox = h('input', { type: 'checkbox', onchange: () => { withGiants = giantsBox.checked; void ask(null); } });
+  const giantsToggle = h('label', { class: 'check' }, giantsBox, 'Mix in the giants');
+  const copy = h('button', { class: 'btn btn--small btn--link', type: 'button', onclick: share }, icon.link(), 'Copy link');
   const shelf = h('section', { class: 'shelf', 'aria-label': 'Recommendations', hidden: true },
-    h('header', { class: 'shelf__head' }, shelfTitle, giantsRow, more), cards);
-  const motion = h('button', { class: 'btn btn--icon', type: 'button', 'aria-pressed': 'false' }, 'Pause fog');
-  const intro = h('div', { class: 'intro' },
-    h('h1', { class: 'intro__title' }, 'Light the games you love. See what comes out of the fog.'),
-    h('p', { class: 'intro__text' }, 'Every hexagon is a Steam game. Pick a few you like and the model finds others, then shows you which of yours led there.'));
+    h('header', { class: 'shelf__head' }, shelfTitle, giantsRow, h('div', { class: 'shelf__tools' }, giantsToggle, more, copy)), cards);
 
-  const desk = h('div', { class: 'desk' }, intro,
-    h('div', { class: 'search' }, h('label', { class: 'search__label', for: 'search' }, 'Find a game you like'), search, found),
-    starters, beacons, status);
-  const page = h('div', { class: 'stage' },
-    h('div', { class: 'world' }, canvas, labels, tip,
-      h('div', { class: 'world__tools' },
-        h('button', { class: 'btn btn--icon', type: 'button', onclick: () => world?.zoom(0.75) }, 'Closer'),
-        h('button', { class: 'btn btn--icon', type: 'button', onclick: () => world?.zoom(1.33) }, 'Further'),
-        h('button', { class: 'btn btn--icon', type: 'button', onclick: () => world?.frameAll() }, 'Whole map'),
-        motion)),
-    desk, shelf);
-  host.replaceChildren(page);
-
-  motion.addEventListener('click', () => {
-    const off = motion.getAttribute('aria-pressed') !== 'true';
-    motion.setAttribute('aria-pressed', String(off));
-    motion.textContent = off ? 'Move fog' : 'Pause fog';
+  const tool = (name: string, mark: SVGElement, act: () => void) =>
+    h('button', { class: 'tool', type: 'button', 'aria-label': name, title: name, onclick: act }, mark);
+  const compass = icon.compass();
+  const motion = tool('Pause the fog', icon.pause(), () => {
+    const off = motion.dataset.off === undefined;
+    motion.toggleAttribute('data-off', off);
+    motion.replaceChildren(off ? icon.play() : icon.pause());
+    const name = off ? 'Move the fog' : 'Pause the fog';
+    motion.setAttribute('aria-label', name); motion.title = name;
     world?.setAmbient(!off);
   });
-  if (reducedMotion()) motion.hidden = true;
+  motion.hidden = reducedMotion();
+
+  const legend = h('ul', { class: 'legend', 'aria-label': 'How to read the map' },
+    ...([[key.mountain, 'The 41 most-liked games'], [key.land, 'Everything else, by genre'],
+      [key.beacon, 'A game you like'], [key.beam, 'What it leads to']] as Array<[() => SVGElement, string]>)
+      .map(([mark, words]) => h('li', {}, mark(), words)));
+
+  const title = { games: 'Light the games you love. See what comes out of the fog.',
+    region: 'New here? Pick the land you like the look of.', player: 'See the map through someone else’s library.' }[way];
+  const words = { games: 'Every hexagon is a Steam game. Pick a few you like and the model finds others, then shows which of yours led there.',
+    region: 'With no games to go on, the best guide is what other players thought. Choose one or more genres.',
+    player: 'These are real players from the data, under made-up names. Pick one, then put their beacons out one by one.' }[way];
+  const ways = h('nav', { class: 'ways', 'aria-label': 'Ways to start' },
+    ...([['games', 'My games'], ['region', 'A genre'], ['player', 'Sample player']] as Array<[Way, string]>).map(([w, name]) =>
+      h('a', { href: PATHS[w], 'data-route': true, 'aria-current': w === way ? 'page' : undefined }, name)));
+  const desk = h('div', { class: 'desk' },
+    h('div', { class: 'intro' }, h('h1', { class: 'intro__title' }, title), h('p', { class: 'intro__text' }, words)),
+    ways, way === 'games' ? searchField : chooser, starters, beacons, status);
+  const stage = h('div', { class: 'stage' }, desk, shelf);
+  const journey = h('div', { class: 'journey' },
+    h('div', { class: 'world' }, canvas, labels, tip, legend,
+      h('div', { class: 'world__tools' },
+        tool('Zoom in', icon.closer(), () => world?.zoom(0.75)), tool('Zoom out', icon.further(), () => world?.zoom(1.33)),
+        tool('Show the whole map', compass, () => world?.frameAll()), motion)),
+    stage);
+  host.replaceChildren(journey);
 
   /* ------------------------------------------------------------- actions */
 
   function toggle(item: number) {
+    if (way === 'region') return;
+    if (telling) scrollTo({ top: 0 });
     if (picks.has(item)) { picks.set(item, !picks.get(item)); void ask(item); return; }
-    if (picks.size >= MAX) { status.textContent = `That is ${MAX} beacons, which is as many as the map holds. Remove one first.`; return; }
+    if (picks.size >= MAX) { status.textContent = `That is ${MAX} beacons, as many as the map holds. Remove one first.`; return; }
     picks.set(item, true);
     void ask(null);
   }
 
-  function remove(item: number) { picks.delete(item); void ask(null); }
+  function remove(item: number) {
+    const at = [...picks.keys()].indexOf(item);
+    picks.delete(item);
+    void ask(null);
+    // The button is gone, so put the keyboard somewhere sensible.
+    const left = beacons.querySelectorAll<HTMLElement>('.beacon__remove');
+    (left[Math.min(at, left.length - 1)] ?? search).focus();
+  }
 
   async function ask(switched: number | null) {
     remember();
     drawBeacons();
-    const lit = [...picks].filter(([, on]) => on).map(([k]) => k);
-    const turn = ++asked;
-    if (!lit.length) {
+    const on = lit(), turn = ++asked;
+    if (way === 'region') return askRegions(turn);
+    if (!on.length) {
       answer = null; draw();
       status.textContent = picks.size ? 'Every beacon is out. Light one to see where it leads.' : '';
       return;
     }
     // The flame should catch at once, not after the network.
-    world?.show({ lit, places: (answer ? places() : []).map(p => ({ ...p, support: p.support.filter(s => lit.includes(s.item_idx)) })) });
+    if (!telling) world?.show({ lit: on, places: places().map(p => ({ ...p, support: p.support.filter(s => on.includes(s.item_idx)) })) });
     try {
-      const next = await get<Answer>('/api/recommend', {
-        items: lit, hidden: [...picks.keys()].filter(k => !lit.includes(k)), n: showing, giants: 'split' });
-      if (turn !== asked) return;
-      const before = answer?.recommendations.slice(0, showing) ?? [];
+      const off = [...picks.keys()].filter(k => !picks.get(k));
+      const next = await recommend(on, [...off, ...known], showing, withGiants);
+      if (turn !== asked || ended) return;
+      const before = answer?.recommendations ?? [];
       answer = next;
       draw();
-      if (switched !== null && before.length)
-        status.textContent = change(map!.names[switched], !!picks.get(switched), before, next.recommendations.slice(0, showing));
-      else status.textContent = lit.length < 3
-        ? `${lit.length === 1 ? 'One beacon lit.' : 'Two beacons lit.'} Add ${3 - lit.length === 1 ? 'one' : 'two'} more for picks that fit you better.`
+      status.textContent = switched !== null && before.length ? change(map.names[switched], !!picks.get(switched), before, next.recommendations)
+        : on.length < 3 ? `${on.length === 1 ? 'One beacon is' : 'Two beacons are'} lit. Add ${on.length === 2 ? 'one' : 'two'} more for picks that fit you better.`
         : 'Put a beacon out to see what it was holding up.';
     } catch (err) {
       if (turn === asked) status.textContent = `The recommendations did not load. ${(err as Error).message}`;
     }
   }
 
-  const places = () => answer!.recommendations.slice(0, showing).map(r => ({ item: r.item_idx, support: r.support.slice(0, 3) }));
+  async function askRegions(turn: number) {
+    if (!regions.size) { best = []; draw(); status.textContent = ''; return; }
+    try {
+      const games = await bestOf([...regions]);
+      if (turn !== asked || ended) return;
+      best = games;
+      draw();
+      status.textContent = regions.size > 1 ? `Games in ${list([...regions])} come first when they match more than one.` : 'Know one of these already? Start from it under My games.';
+    } catch (err) {
+      if (turn === asked) status.textContent = `The games did not load. ${(err as Error).message}`;
+    }
+  }
+
+  async function loadPlayer(id: string) {
+    const turn = ++asked;
+    chooser.querySelectorAll('[data-player]').forEach(b => b.setAttribute('aria-pressed', String((b as HTMLElement).dataset.player === id)));
+    try {
+      const lib = await library(id);
+      if (turn !== asked || ended) return;
+      picks.clear();
+      lib.liked.slice(0, MAX).forEach(i => picks.set(i, true));
+      known = lib.history.map(g => g.idx).filter(i => !lib.liked.includes(i));
+      history.replaceState(null, '', `?player=${encodeURIComponent(id)}`);
+      void ask(null);
+    } catch (err) { if (turn === asked) status.textContent = `That player did not load. ${(err as Error).message}`; }
+  }
+
+  async function share() {
+    try { await navigator.clipboard.writeText(location.href); copy.lastChild!.textContent = 'Copied'; }
+    catch { copy.lastChild!.textContent = 'Copy it from the address bar'; }
+    setTimeout(() => { copy.lastChild!.textContent = 'Copy link'; }, 2200);
+  }
+
+  const places = (): View['places'] => (way === 'region'
+    ? best.slice(0, showing).map(g => ({ item: g.item_idx, support: [] }))
+    : (answer?.recommendations ?? []).map(r => ({ item: r.item_idx, support: r.support.slice(0, 3) })));
 
   /* ------------------------------------------------------------- drawing */
 
+  const point = (item: number) => ({
+    onpointerenter: () => { if (!telling) world?.setFocus(item); }, onpointerleave: () => { if (!telling) world?.setFocus(null); },
+    onfocusin: () => { if (!telling) world?.setFocus(item); }, onfocusout: () => { if (!telling) world?.setFocus(null); },
+  });
+
   function drawBeacons() {
-    starters.hidden = picks.size > 0;
-    page.toggleAttribute('data-started', picks.size > 0);
+    starters.hidden = way !== 'games' || picks.size > 0;
+    stage.toggleAttribute('data-started', picks.size > 0 || regions.size > 0);
+    const held = document.activeElement?.closest<HTMLElement>('.beacon')?.dataset.item;
     beacons.replaceChildren(...[...picks].map(([item, on]) => {
-      const name = map!.names[item];
-      return h('li', { class: 'beacon', 'data-on': on },
-        h('button', { class: 'beacon__switch', type: 'button', 'aria-pressed': String(on), onclick: () => toggle(item),
-          onpointerenter: () => world?.setFocus(item), onpointerleave: () => world?.setFocus(null) },
+      const name = map.names[item];
+      return h('li', { class: 'beacon', 'data-on': on, 'data-item': item, ...point(item) },
+        h('button', { class: 'beacon__switch', type: 'button', 'aria-pressed': String(on), onclick: () => toggle(item) },
           h('span', { class: 'beacon__flame', 'aria-hidden': 'true' }), name),
         h('button', { class: 'beacon__remove', type: 'button', 'aria-label': `Remove ${name}`, onclick: () => remove(item) }, '×'));
     }));
+    if (held) beacons.querySelector<HTMLElement>(`[data-item="${held}"] .beacon__switch`)?.focus();
   }
 
-  function card(r: Rec, i: number): HTMLElement {
-    const why = reason(r), cost = price(r.price);
-    const el = h('li', { class: 'card', style: `--i:${i}`,
-      onpointerenter: () => world?.setFocus(r.item_idx), onpointerleave: () => world?.setFocus(null),
-      onfocusin: () => world?.setFocus(r.item_idx), onfocusout: () => world?.setFocus(null) },
-      h('img', { class: 'card__cover', src: COVER(map!.ids[r.item_idx]), alt: '', width: 460, height: 215, loading: 'lazy' }),
-      h('h3', { class: 'card__name' }, r.name),
-      h('p', { class: 'card__why' }, why.text),
-      why.without && h('p', { class: 'card__without' }, `Otherwise: ${why.without}`),
-      h('p', { class: 'card__foot' }, cost && h('span', {}, cost),
-        h('a', { href: r.steam_url, target: '_blank', rel: 'noopener' }, 'See on Steam')));
-    return el;
+  function card(item: number, name: string, i: number, body: Node[], cost: string, url: string): HTMLElement {
+    const region = map.regions[map.region[item]], steam = STEAM_COVERS && !map.no_cover.includes(item);
+    const own = region === 'Other' ? 'adventure' : slug(region);
+    return h('li', { class: 'card', style: `--i:${i}`, 'data-item': item, ...point(item) },
+      h('img', { class: 'card__cover', src: steam ? COVER(map.ids[item]) : `/prints/${own}.webp`, alt: '', width: 460, height: 215, decoding: 'async' }),
+      h('h3', { class: 'card__name' }, name), h('div', { class: 'card__body' }, ...body),
+      h('p', { class: 'card__foot' }, h('span', {}, cost),
+        h('a', { href: url, target: '_blank', rel: 'noopener', 'aria-label': `${name} on Steam` }, 'See on Steam')));
   }
 
-  /** Tell the scene which part of it the page leaves open. */
-  function place() {
-    if (!world) return;
-    const box = canvas.getBoundingClientRect();
-    if (!matchMedia('(min-width: 900px)').matches) { world.setFree(0, 30, box.width, box.height - 10); return; }
-    const left = desk.getBoundingClientRect().right - box.left;
-    const bottom = shelf.hidden ? box.height - 10 : shelf.getBoundingClientRect().top - box.top;
-    world.setFree(left, 66, box.width - 12, Math.min(bottom, innerHeight));
+  function recCard(r: Rec, i: number) {
+    const why = reason(r);
+    return card(r.item_idx, r.name, i, [h('p', {}, why.text),
+      ...(why.without ? [h('p', { class: 'card__without' }, `Otherwise: ${why.without}`)] : [])], price(r.price), r.steam_url);
   }
+
+  let settle = 0;
+  function onResize() { clearTimeout(settle); settle = window.setTimeout(resized, 120); }
 
   let framed = '';
   function draw() {
-    shelf.hidden = !answer;
-    if (!answer) { cards.replaceChildren(); place(); world?.show({ lit: [], places: [] }); world?.frameAll(); framed = ''; return; }
-    const recs = answer.recommendations.slice(0, showing);
-    shelfTitle.textContent = 'Out of the fog';
-    giantsRow.textContent = `Too big to miss: ${answer.giants.map(g => g.name).join(', ')}`;
-    more.textContent = showing === FIRST ? 'Show five more' : 'Show five';
-    // Cards that stay keep their element, so only what changed moves.
-    const old = new Map([...cards.children].map(c => [(c as HTMLElement).dataset.item, c as HTMLElement]));
-    cards.replaceChildren(...recs.map((r, i) => {
-      const el = card(r, i);
-      el.dataset.item = String(r.item_idx);
-      if (!old.has(el.dataset.item)) el.classList.add('card--new');
-      return el;
-    }));
+    const shown = way === 'region' ? best.slice(0, showing).map((g, i) => card(g.item_idx, g.name, i,
+      [h('p', {}, `${g.sentiment || 'Few'} reviews on Steam.`)], price(g.price), `https://store.steampowered.com/app/${map.ids[g.item_idx]}/`))
+      : (answer?.recommendations ?? []).map(recCard);
+    shelf.hidden = !shown.length;
+    legend.hidden = !!shown.length;
+    shelfTitle.textContent = way === 'region' ? `Best of ${list([...regions])}` : 'Out of the fog';
+    giantsRow.hidden = way === 'region' || withGiants;
+    giantsRow.textContent = answer?.giants ? `Too big to miss: ${answer.giants.map(g => g.name).join(', ')}` : '';
+    giantsToggle.hidden = way === 'region';
+    more.textContent = showing === FIRST ? 'Show ten' : 'Show five';
+    const old = new Set([...cards.children].map(c => (c as HTMLElement).dataset.item));
+    shown.forEach(el => { if (!old.has(el.dataset.item)) el.classList.add('card--new'); });
+    cards.replaceChildren(...shown);
+    if (!telling) aim();
+  }
+
+  /** Point the map at the visitor's own answer. */
+  function aim() {
     place();
-    const p = places(), lit = [...picks].filter(([, on]) => on).map(([k]) => k);
-    world?.show({ lit, places: p });
-    const all = [...lit, ...p.map(q => q.item)], key = all.join();
-    if (key !== framed) world?.frameItems(all);
-    framed = key;
+    const p = places(), on = lit();
+    world?.show({ lit: on, places: p });
+    const all = [...on, ...p.map(q => q.item)], now = all.join();
+    if (now !== framed) { if (all.length) world?.frameItems(all); else world?.frameAll(); }
+    framed = now;
+  }
+
+  const wide = matchMedia('(min-width: 900px)');
+  /** Tell the scene which part of it the page leaves open. */
+  function place(panel: HTMLElement | null = null) {
+    if (!world) return;
+    const w = canvas.clientWidth, tall = canvas.clientHeight;
+    if (!wide.matches) { world.setFree(0, 64, w, tall - 8); return; }
+    const left = (panel ?? desk).getBoundingClientRect().right - canvas.getBoundingClientRect().left;
+    const cut = panel || shelf.hidden ? tall - 10 : shelf.offsetTop;
+    world.setFree(left + 8, 74, w - 12, Math.max(tall * 0.5, Math.min(cut, tall)));
   }
 
   /* -------------------------------------------------------------- search */
@@ -170,9 +267,11 @@ export async function mountMapPage(host: HTMLElement): Promise<() => void> {
   let marked = -1, matches: number[] = [];
   function lookup() {
     const q = search.value.trim().toLowerCase();
-    matches = !q || !map ? [] : map.names
-      .map((n, i) => ({ i, at: n.toLowerCase().indexOf(q) })).filter(m => m.at >= 0 && !picks.has(m.i))
-      .sort((a, b) => Number(a.at > 0) - Number(b.at > 0) || map!.likes[b.i] - map!.likes[a.i]).slice(0, 7).map(m => m.i);
+    // A match at the start of any word beats one inside a word; then the better known game.
+    matches = !q ? [] : map.names.flatMap((n, i) => {
+      const at = n.toLowerCase().indexOf(q);
+      return at < 0 || picks.has(i) ? [] : [{ i, inside: at > 0 && /[a-z0-9]/i.test(n[at - 1]) }];
+    }).sort((x, y) => Number(x.inside) - Number(y.inside) || map.likes[y.i] - map.likes[x.i]).slice(0, 7).map(m => m.i);
     marked = matches.length ? 0 : -1;
     drawFound(q);
   }
@@ -181,8 +280,8 @@ export async function mountMapPage(host: HTMLElement): Promise<() => void> {
     search.setAttribute('aria-expanded', String(!!q));
     found.replaceChildren(...(matches.length ? matches.map((item, i) =>
       h('li', { class: 'found__item', role: 'option', id: `found-${i}`, 'aria-selected': String(i === marked),
-        onpointerdown: (e: Event) => { e.preventDefault(); choose(item); } }, map!.names[item]))
-      : [h('li', { class: 'found__none' }, 'No game by that name. The list ends in 2016.')]));
+        onpointerdown: (e: Event) => { e.preventDefault(); choose(item); } }, map.names[item]))
+      : [h('li', { class: 'found__none' }, 'No game by that name. The data ends in 2016.')]));
     if (marked >= 0) search.setAttribute('aria-activedescendant', `found-${marked}`); else search.removeAttribute('aria-activedescendant');
   }
   function choose(item: number) { search.value = ''; matches = []; drawFound(''); toggle(item); }
@@ -202,34 +301,89 @@ export async function mountMapPage(host: HTMLElement): Promise<() => void> {
   /* ------------------------------------------------- address and loading */
 
   function remember() {
-    const code = [...picks].map(([k, on]) => map!.ids[k] + (on ? '' : '-')).join('.');
-    history.replaceState(null, '', code ? `?games=${code}` : location.pathname);
+    if (way === 'games') {
+      const code = [...picks].map(([k, on]) => map.ids[k] + (on ? '' : '-')).join('.');
+      history.replaceState(null, '', code ? `?games=${code}` : location.pathname);
+    } else if (way === 'region') {
+      const code = [...regions].map(r => `genre=${encodeURIComponent(r)}`).join('&');
+      history.replaceState(null, '', code ? `?${code}` : location.pathname);
+    }
   }
 
   map = await loadMap();
-  const byId = new Map(map.ids.map((id, i) => [id, i]));
-  starters.replaceChildren(h('p', { class: 'starters__label' }, 'Or start with one of these'),
-    ...STARTERS.flatMap(id => { const i = byId.get(id); return i === undefined ? [] : [h('button', { class: 'chip', type: 'button', onclick: () => toggle(i) }, map!.names[i])]; }));
-  for (const part of (new URLSearchParams(location.search).get('games') ?? '').split('.').slice(0, MAX)) {
-    const i = byId.get(part.replace('-', ''));
-    if (i !== undefined) picks.set(i, !part.endsWith('-'));
+  const query = new URLSearchParams(location.search);
+  if (way === 'games') {
+    const byId = new Map(map.ids.map((id, i) => [id, i]));
+    starters.replaceChildren(h('p', { class: 'starters__label' }, 'Or start with one of these'),
+      ...STARTERS.flatMap(id => { const i = byId.get(id); return i === undefined ? [] : [h('button', { class: 'chip', type: 'button', onclick: () => toggle(i) }, map.names[i])]; }));
+    for (const part of (query.get('games') ?? '').split('.').slice(0, MAX)) {
+      const i = byId.get(part.replace('-', ''));
+      if (i !== undefined) picks.set(i, !part.endsWith('-'));
+    }
+  } else if (way === 'region') {
+    chooser.hidden = false; chooser.classList.add('chooser--prints');
+    query.getAll('genre').filter(g => map.regions.includes(g) && g !== 'Other').forEach(g => regions.add(g));
+    chooser.replaceChildren(...map.regions.filter(r => r !== 'Other').map(r => {
+      const b = h('button', { class: 'print', type: 'button', 'aria-pressed': String(regions.has(r)), onclick: () => {
+        if (!regions.delete(r)) regions.add(r);
+        b.setAttribute('aria-pressed', String(regions.has(r)));
+        void ask(null);
+      } }, h('img', { src: `/prints/${slug(r)}.webp`, alt: '', width: 320, height: 240, loading: 'lazy' }), h('span', {}, r));
+      return b;
+    }));
+  } else {
+    chooser.hidden = false;
+    void players().then(ps => chooser.replaceChildren(...ps.map(p =>
+      h('button', { class: 'person', type: 'button', 'data-player': p.id, 'aria-pressed': String(p.id === query.get('player')), onclick: () => void loadPlayer(p.id) },
+        h('strong', {}, p.display), h('span', {}, `${p.taste.replace(' · ', ', ')}. ${p.history_size} games`)))))
+      .catch(err => { status.textContent = `The players did not load. ${(err as Error).message}`; });
   }
 
+  // The words are usable before the scene arrives.
+  drawBeacons();
+  const story = way === 'games' ? mountStory(journey, host, map, {
+    tell(view, panel) {
+      telling = true;
+      place(panel);
+      world?.show(view);
+      const all = [...view.lit, ...view.places.map(p => p.item)];
+      if (all.length) world?.frameItems(all); else world?.frameAll();
+    },
+    stop() { if (!telling) return; telling = false; framed = '-'; aim(); },
+  }) : null;
+
+  const destroy = () => {
+    ended = true;
+    removeEventListener('resize', onResize);
+    story?.destroy();
+    world?.destroy();
+  };
   const { World: Engine } = await import('../world/world');
-  world = new Engine(canvas, map, {
+  if (ended) return { destroy() {} };
+  const options: ConstructorParameters<typeof Engine>[2] = {
     labels, still: reducedMotion(), onPick: toggle,
+    onTurn: yaw => { compass.style.transform = `rotate(${yaw}rad)`; },
     onHover: (i, x, y) => {
       tip.toggleAttribute('data-on', i !== null);
       if (i === null) return;
-      const n = map!.likes[i], box = canvas.getBoundingClientRect();
-      tip.textContent = `${map!.names[i]}, liked by ${n.toLocaleString('en')} ${n === 1 ? 'player' : 'players'}`;
+      const n = map.likes[i], box = canvas.getBoundingClientRect();
+      tip.textContent = `${map.names[i]}, liked by ${n.toLocaleString('en')} ${n === 1 ? 'player' : 'players'}`;
       tip.style.transform = `translate(${Math.min(x - box.left + 14, box.width - tip.offsetWidth - 8)}px, ${y - box.top + 18}px)`;
     },
-  });
-  addEventListener('resize', place);
+  };
+  try { world = new Engine(canvas, map, options); }
+  catch {
+    // No WebGL. Everything but the picture still works.
+    desk.append(h('p', { class: 'flat' }, 'This browser cannot draw the 3D map. The recommendations and reasons below are the same.'));
+  }
+  function resized() { place(); if (!telling) { framed = '-'; aim(); } }
+  addEventListener('resize', onResize);
   place();
-  page.setAttribute('data-ready', '');
-  if (picks.size) void ask(null); else world.frameAll(true);
-  (window as unknown as { __world: World }).__world = world;
-  return () => { removeEventListener('resize', place); world?.destroy(); };
+  world?.frameAll(true);
+  journey.setAttribute('data-ready', '');
+  if (way === 'player' && query.get('player')) void loadPlayer(query.get('player')!);
+  else if (picks.size || regions.size) void ask(null);
+  story?.ready();
+  Object.assign(window, { __world: world });
+  return { destroy };
 }

@@ -30,7 +30,7 @@ from core.calibration import (CalibratedRecommender, build_genre_map, calibrated
 from core.data import RANDOM_SEED, items_by_user, load_dataset, make_split, make_temporal_split
 from core.evaluation import evaluate_users, holm, mean_ci, paired_bootstrap, spread
 from core.explain import Explainer, explanation_report
-from core.persistence import ARTIFACT_DIR, dump_embedding_projection, item_vectors, save_model
+from core.persistence import ARTIFACT_DIR, save_model
 from core.serving import N_GIANTS, find_giants
 from core.recommender import BayesianPersonalizedRanking, ContentRecommender, HybridRecommender
 from core.tuning import SPLIT_SEEDS, TUNED_PATH, Fold, fit_bpr
@@ -238,10 +238,12 @@ def games_shown(data, live, everything, known):
     giants = set(find_giants(likes).tolist())
     apart = {u: set(known[u]) | giants for u in users}
     everyone = {u: {0} for u in users}      # only the counts are used
-    top = lambda model, hide: np.flatnonzero(
-        evaluate_users(model, users, everyone, hide, data.n_items)[1]).tolist()
-    return {'popularity': top(PopularityRecommender().fit(everything), known),
-            'waypoint': top(live, known), 'waypoint_off_giants': top(live, apart)}
+    counts = lambda model, hide: evaluate_users(model, users, everyone, hide, data.n_items)[1]
+    plain = counts(live, known)
+    top = lambda c: np.flatnonzero(c).tolist()
+    shown = {'popularity': top(counts(PopularityRecommender().fit(everything), known)),
+             'waypoint': top(plain), 'waypoint_off_giants': top(counts(live, apart))}
+    return shown, float(plain[list(giants)].sum() / plain.sum())
 
 
 def bpr_parity(fold, cfg):
@@ -344,11 +346,11 @@ def main():
     known = items_by_user(data.df)
     liked = items_by_user(data.df, positive_only=True)
     save_model(ease.B, TOPK_WEIGHTS, live.prior, liked, known, data)
-    dump_embedding_projection(item_vectors(ease.B), data.games)
-    shown = games_shown(data, live, everything, known)
+    shown, giant_share = games_shown(data, live, everything, known)
     build_map(ease.B, data.games, np.asarray(everything.sum(axis=0)).ravel(), shown)
     results['games_shown'] = {k: len(v) for k, v in shown.items()}
-    print('  games ever shown:', results['games_shown'])
+    results['giant_share'] = giant_share      # of all plain top-ten places
+    print('  games ever shown:', results['games_shown'], f'giants take {giant_share:.1%}')
 
     names = [g['app_name'] or g['title'] or f'item {i}' for i, g in data.games.iterrows()]
     users = np.random.RandomState(RANDOM_SEED).choice(data.n_users, EXPLAIN_USERS, replace=False).tolist()

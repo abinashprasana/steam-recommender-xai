@@ -174,7 +174,7 @@ export function beacon(): BufferGeometry {
   return g;
 }
 
-/** The Waypoint mark (brand/logo.ts) as a solid, its point at the origin. */
+/** The Waypoint mark (public/favicon.svg) as a solid, its point at the origin. */
 export function pin(): BufferGeometry {
   const y = (v: number) => (22.2 - v) / 10, x = (v: number) => (v - 12) / 10;
   const frame = new Shape([[12, 22.2], [21.2, 4.6], [2.8, 4.6]].map(([a, b]) => ({ x: x(a), y: y(b) }) as never));

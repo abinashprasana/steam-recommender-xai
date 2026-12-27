@@ -4,19 +4,33 @@
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
     <meta name="color-scheme" content="light" />
+    <link rel="icon" type="image/svg+xml" href="/favicon.svg" />
     <title>Waypoint</title>
     <meta name="description" content="Light the Steam games you love and see which others come out of the fog, with the reason for each." />
     <meta name="theme-color" content="#dde6ea" />
     <meta property="og:type" content="website" />
-    <meta property="og:title" content="Waypoint" />
+    <meta property="og:title" content="Waypoint: see which Steam games come out of the fog" />
+    <meta property="og:image" content="https://steam-recommender-xai-eta.vercel.app/share.jpg" />
+    <meta property="og:image:alt" content="A printed relief map in fog, with lit beacons and beams crossing between mountains" />
     <meta property="og:description" content="Light the Steam games you love and see which others come out of the fog, with the reason for each." />
     <meta name="twitter:card" content="summary_large_image" />
     <meta name="twitter:title" content="Waypoint" />
     <meta name="twitter:description" content="Light the Steam games you love and see which others come out of the fog, with the reason for each." />
   </head>
   <body>
-    <header class="nav"><span id="nav-brand"></span></header>
-    <main id="app"></main>
+    <a class="skip" href="#app">Skip to the page</a>
+    <header class="nav">
+      <a class="brand" href="/" data-route><svg width="26" height="26" viewBox="0 0 24 24" aria-hidden="true"><path fill="currentColor" fill-rule="evenodd" d="M12 22.2 2.8 4.6h18.4zM12 15.29 8.08 7.8h7.84zM12 9.07a1.1 1.1 0 1 1 0 2.2 1.1 1.1 0 0 1 0-2.2z"/></svg><span class="brand__word">Waypoint</span></a>
+      <nav class="nav__links" aria-label="Main">
+        <a class="nav__link" href="/" data-route>Map</a>
+        <a class="nav__link" href="/evidence" data-route>Evidence</a>
+      </nav>
+    </header>
+    <main id="app" tabindex="-1"></main>
+    <footer class="foot">
+      <p>Built by Abinash Prasana Selvanathan. <a href="https://github.com/abinashprasana/steam-recommender-xai">Source on GitHub</a></p>
+      <p>Reviews from the UCSD Steam data, up to 2016. Game names and covers belong to their owners. Not affiliated with Valve or Steam.</p>
+    </footer>
     <script type="module" src="/src/main.ts"></script>
   </body>
 </html>

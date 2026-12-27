@@ -2,14 +2,16 @@
 
 # 🧭 Waypoint · Steam Game Recommender
 
-**Seven models through one evaluation harness, and explanations that are computed, then checked.**
+**Light the games you love on a foggy map, see which others rise, and why.**
+
+![A printed relief map in fog, with lit beacons and beams crossing between mountains](frontend/public/share.jpg)
 
 [![Python](https://img.shields.io/badge/Python-3.11+-3776AB?style=for-the-badge&logo=python&logoColor=white)](https://python.org)
 [![PyTorch](https://img.shields.io/badge/BPR-From%20Scratch-EE4C2C?style=for-the-badge&logo=pytorch&logoColor=white)](https://pytorch.org)
 [![Flask](https://img.shields.io/badge/API-Flask-000000?style=for-the-badge&logo=flask&logoColor=white)](https://flask.palletsprojects.com)
 [![TypeScript](https://img.shields.io/badge/UI-Vite%20%2B%20TypeScript-3178C6?style=for-the-badge&logo=typescript&logoColor=white)](https://vitejs.dev)
 [![Explanations](https://img.shields.io/badge/Explanations-95%25%20survive%20retraining-f0a868?style=for-the-badge)](.)
-[![Tests](https://img.shields.io/badge/Tests-82%20passing-2ea44f?style=for-the-badge)](.)
+[![Tests](https://img.shields.io/badge/Tests-105%20passing-2ea44f?style=for-the-badge)](.)
 [![Deployment](https://img.shields.io/badge/Deployment-Vercel-000000?style=for-the-badge&logo=vercel&logoColor=white)](https://steam-recommender-xai-eta.vercel.app/)
 
 <br/>
@@ -24,7 +26,7 @@
 
 [![Open Live App](https://img.shields.io/badge/Open%20Live%20App%20%F0%9F%9A%80-000000?style=for-the-badge&logo=vercel&logoColor=white)](https://steam-recommender-xai-eta.vercel.app/)
 
-The app is deployed on Vercel, running the same Flask API and Vite front end described below. Open it, pick a player under Live Recommendations, and the counterfactual explanations are computed on that request, by the same kind of model the results table reports, trained on all the data.
+The app is deployed on Vercel, running the same Flask API and Vite front end described below. Pick a few games you like and the recommendations and reasons are computed on that request.
 
 ---
 
@@ -60,15 +62,25 @@ On data this sparse, popularity is very hard to beat. The served model does it o
 
 A Flask JSON API serves a Vite and TypeScript front end, with live inference. The same setup runs locally or on Vercel.
 
-Three pages. **Results** is the full evaluation report with the charts drawn from `results.json` at load time. **Live Recommendations** picks a real player from the training data and returns ten games, each with its explanation. **New Player** is the cold start path, filtered by genre and ranked by reviews, for someone with no history at all.
+The whole catalogue is one 3D map in morning fog, one hexagon per game.
 
-The hero renders 2,610 games as a point cloud, with edges between games the served model treats alike.
+| On the map | What it is |
+|:---|:---|
+| Coloured regions | Genres. Distance means genre, nothing more |
+| Mountains | The 41 most-liked games, visible to everyone |
+| Beacon | A game you like |
+| Beam | How strongly it supports a recommendation, from the model's own weight |
+| Place that rises | A recommended game |
+
+Put a beacon out and the map does the sum again: places sink, others rise, and one sentence says what changed. There are three ways in: your own games (`/`), a genre (`/new-player`) or a sample player (`/recommend`). `/evidence` shows how well it works, with every number read from `results.json`.
+
+The scene is three.js with everything repeated drawn in one call, about 25 draw calls in all. Fog is a halftone screen in the shader rather than a volume, so it is cheap: about 4 ms a frame on integrated graphics. It follows the reduced-motion setting, and a list mirrors the map for keyboards and screen readers.
 
 | Endpoint | Purpose |
 |:---|:---|
 | `GET /api/users` | Sample players |
 | `GET /api/recommend/<id>?n=10` | Recommendations for a player in the data |
-| `POST /api/recommend` | Recommendations from any 1 to 50 games: `{"items": [361, 2274], "n": 10}` |
+| `POST /api/recommend` | Recommendations from any 1 to 50 games: `{"items": [361, 2274], "n": 10}`. Optional: `"hidden"`, games never to suggest, and `"giants": "split"` to list the 41 most-liked apart |
 | `GET /api/games?q=portal` | Find a game and its `item_idx` |
 | `GET /api/cold-start?genre=RPG` | Best-reviewed games in the chosen genres |
 | `GET /api/results` | The evaluation report |
@@ -81,7 +93,7 @@ The hero renders 2,610 games as a point cloud, with edges between games the serv
 
 |  | 🏆 Best NDCG@10 | 🔍 Explanations that survive retraining | ⚡ Recommend + explain | 🎮 Games | 👥 Players | ✅ Tests |
 |:---:|:---:|:---:|:---:|:---:|:---:|:---:|
-| **Value** | **0.1619** | **94.7% ±3.6%** | **7 ms** | **2,610** | **5,794** | **82** |
+| **Value** | **0.1619** | **94.7% ±3.6%** | **7 ms** | **2,610** | **5,794** | **105** |
 
 *EASE with a small popularity boost, random split. Popularity alone scores 0.1562. Response time is the median on a laptop.*
 
@@ -204,6 +216,19 @@ Coverage is from the random split.
 
 **Tuning changed the story.** An earlier version concluded that popularity beats every personalised model. The baselines had never been tuned. The popularity term matters most: without it EASE scores 0.1539 and 0.0777, no better than popularity, though it shows 42% of the catalogue. The boost was chosen by a rule fixed in advance: the most varied setting that costs no accuracy on validation data.
 
+**Most of any top ten is the same few games.** 95% of plain top-ten places go to the 41 most-liked games. With those left out, the picture is:
+
+<div align="center">
+
+| 41 most-liked left out | Popularity | Served model | Games shown |
+|:---|:---:|:---:|:---:|
+| NDCG@10 (random) | 0.0317 | **0.0483** ✓ | 13 / 631 |
+| NDCG@10 (temporal) | 0.0328 | 0.0339 | 13 / 413 |
+
+</div>
+
+On the random split that is a clear gain of about 50%. On the temporal split the two are level. The site lists the 41 apart for this reason.
+
 **BPR is a poor fit here.** Its best setting is so heavily regularised that it recommends 1% of the catalogue. Adding a popularity boost brings it level with popularity and no further.
 
 **Where the original 0.5203 went.** Scoring one random split's players against 99 random games instead of the whole catalogue gives 0.4995 instead of 0.1631, about three times higher for the same model.
@@ -291,13 +316,18 @@ waypoint/
 │   ├── evaluation.py           shared harness, bootstrap, Holm correction
 │   ├── calibration.py          Steck 2018 calibrated re-ranking
 │   ├── explain.py              exact counterfactuals and how they are measured
-│   ├── persistence.py          model files (no pickle) and the hero projection
+│   ├── persistence.py          model files, no pickle
 │   ├── serving.py              what the API answers; needs only NumPy
+│   ├── worldmap.py             lays the catalogue out as a hexagon map
+│   ├── covers.py               checks which games have a Steam cover
 │   └── xai.py, bias.py, plotstyle.py    catalogue figures
 ├── artifacts/                  model.npz and catalog.json, loaded by the server
-├── frontend/                   Vite and TypeScript UI
-├── static/                     generated figures and the hero projection
-├── docs/ui-followups.md        UI text to update for the new results
+├── frontend/
+│   ├── src/world/              the 3D map: shaders, models, camera, fog
+│   ├── src/app/                pages: map, story, evidence
+│   ├── public/prints/          ten region prints, AI-generated for this project
+│   └── tests/                  wording, hexagon maths and colour contrast
+├── static/                     map.json for the site, and generated figures
 └── tests/
 ```
 
@@ -351,6 +381,7 @@ python train.py --parity
 
 # tests
 python -m pytest tests/ -q
+npm --prefix frontend test
 ```
 </details>
 
@@ -378,6 +409,12 @@ Explanations describe the model, not the player: they say which games drive a re
 | Larger catalogue and longer history | Weakens the popularity baseline's advantage |
 
 </div>
+
+---
+
+## 🖼️ Artwork and names
+
+The 3D models, shaders and map are drawn in code. The region prints were generated with an image model. Fonts are National Park and Atkinson Hyperlegible Next, both under the SIL Open Font License. Game names and cover images belong to their owners and load from Steam; set `STEAM_COVERS` to `false` in `frontend/src/app/map-page.ts` to use the prints instead. This project is not affiliated with Valve or Steam.
 
 ---
 
