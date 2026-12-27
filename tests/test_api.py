@@ -185,3 +185,52 @@ def test_server_does_not_import_the_training_stack():
     code = "import sys, app; app.get_recommender(); print(sorted({'pandas','scipy','sklearn','torch','joblib'} & set(sys.modules)))"
     out = subprocess.run([sys.executable, '-c', code], cwd=ROOT, capture_output=True, text=True, check=True)
     assert out.stdout.strip() == '[]'
+
+
+def picks_of(client, *names):
+    return [client.get('/api/games', query_string={'q': n}).get_json()['games'][0]['item_idx'] for n in names]
+
+
+def test_split_lists_the_giants_apart(client):
+    giants = webapp.get_recommender().giants
+    items = picks_of(client, 'Portal 2', 'Terraria', 'FTL')
+    body = client.post('/api/recommend', json={'items': items, 'giants': 'split'}).get_json()
+    assert len(body['recommendations']) == 10 and len(body['giants']) == 3
+    assert not giants & {r['item_idx'] for r in body['recommendations']}
+    assert {r['item_idx'] for r in body['giants']} <= giants
+    for r in body['recommendations']:
+        if r['counterfactual']:
+            assert r['counterfactual']['replacement']['item_idx'] not in giants
+
+
+def test_putting_a_game_out_matches_its_explanation(client):
+    """What the card promises is what a visitor sees when they switch the game off."""
+    items = picks_of(client, 'Portal 2', 'Terraria', 'FTL', 'Stardew')
+    ask = lambda on, hidden: client.post('/api/recommend', json={
+        'items': on, 'hidden': hidden, 'giants': 'split'}).get_json()['recommendations']
+    checked = 0
+    for r in ask(items, []):
+        gone = [g['item_idx'] for g in (r['counterfactual'] or {'removed': []})['removed']]
+        if not gone or len(gone) == len(items):
+            continue
+        after = {x['item_idx'] for x in ask([i for i in items if i not in gone], gone)}
+        assert r['item_idx'] not in after
+        assert r['counterfactual']['replacement']['item_idx'] in after
+        assert not set(gone) & after
+        checked += 1
+    assert checked
+
+
+def test_support_is_the_models_own_weight(client):
+    rec = webapp.get_recommender()
+    items = picks_of(client, 'Portal 2', 'Terraria')
+    for r in client.post('/api/recommend', json={'items': items}).get_json()['recommendations']:
+        for s in r['support']:
+            assert s['item_idx'] in items
+            assert s['weight'] == pytest.approx(float(rec.explainer.B[s['item_idx'], r['item_idx']]))
+
+
+@pytest.mark.parametrize('extra', [{'giants': 'x'}, {'giants': None}, {'hidden': 'a'}, {'hidden': [-1]},
+                                   {'hidden': [0] * 51}])
+def test_bad_options_are_400(client, extra):
+    assert client.post('/api/recommend', json={'items': [1], **extra}).status_code == 400

@@ -31,8 +31,10 @@ from core.data import RANDOM_SEED, items_by_user, load_dataset, make_split, make
 from core.evaluation import evaluate_users, holm, mean_ci, paired_bootstrap, spread
 from core.explain import Explainer, explanation_report
 from core.persistence import ARTIFACT_DIR, dump_embedding_projection, item_vectors, save_model
+from core.serving import N_GIANTS, find_giants
 from core.recommender import BayesianPersonalizedRanking, ContentRecommender, HybridRecommender
 from core.tuning import SPLIT_SEEDS, TUNED_PATH, Fold, fit_bpr
+from core.worldmap import build_map
 from core.xai import run_xai
 
 plotstyle.apply()
@@ -196,6 +198,52 @@ def accuracy_gate(ndcg):
     return failures
 
 
+def off_giants(folds, tuned):
+    """Accuracy once the most-liked games are out of the running.
+
+    Those games take most of any list, so this is where a personal recommendation
+    has to earn its place. Players whose held-out games are all giants drop out.
+    """
+    scores = {'Popularity': [], 'EASE': []}
+    hits = {name: [] for name in scores}
+    shown = {name: [] for name in scores}
+    for fold in folds:
+        giants = set(find_giants(np.asarray(fold.csr.sum(axis=0)).ravel()).tolist())
+        relevant = {u: set(v) - giants for u, v in fold.relevant.items()}
+        relevant = {u: v for u, v in relevant.items() if v}
+        known = {u: set(fold.known.get(u, ())) | giants for u in relevant}
+        users = sorted(relevant)
+        models = {'Popularity': PopularityRecommender().fit(fold.csr),
+                  'EASE': Boosted(Trimmed(tuned['EASE']['reg']).fit(fold.csr), fold.csr, tuned['EASE']['boost'])}
+        for name, model in models.items():
+            metrics, counts = evaluate_users(model, users, relevant, known, fold.n_items)
+            for store, m in ((scores, f'NDCG@{K}'), (hits, f'HitRate@{K}')):
+                row = np.full(fold.csr.shape[0], np.nan)
+                row[users] = metrics[m]
+                store[name].append(row)
+            shown[name].append(int((counts > 0).sum()))
+    # One value per player, averaged over the splits they appear in.
+    per_user = {name: np.nanmean(np.stack(rows)[:, ~np.isnan(np.stack(rows)).all(axis=0)], axis=0)
+                for name, rows in scores.items()}
+    out = {name: {'ndcg': list(mean_ci(per_user[name])), 'hit_rate': float(np.nanmean(np.stack(hits[name]))),
+                  'games_shown': float(np.mean(shown[name]))} for name in scores}
+    return {**out, 'versus_popularity': paired_bootstrap(per_user['EASE'] - per_user['Popularity']),
+            'players': len(per_user['EASE']), 'giants': N_GIANTS}
+
+
+def games_shown(data, live, everything, known):
+    """Which games each way of recommending ever puts in anyone's top ten."""
+    users = list(range(data.n_users))
+    likes = np.asarray(everything.sum(axis=0)).ravel()
+    giants = set(find_giants(likes).tolist())
+    apart = {u: set(known[u]) | giants for u in users}
+    everyone = {u: {0} for u in users}      # only the counts are used
+    top = lambda model, hide: np.flatnonzero(
+        evaluate_users(model, users, everyone, hide, data.n_items)[1]).tolist()
+    return {'popularity': top(PopularityRecommender().fit(everything), known),
+            'waypoint': top(live, known), 'waypoint_off_giants': top(live, apart)}
+
+
 def bpr_parity(fold, cfg):
     """The PyTorch port against the NumPy reference: same settings, several seeds."""
     cfg = {**cfg, 'optimizer': 'sgd', 'learning_rate': 0.05}
@@ -262,6 +310,15 @@ def main():
     if failures:
         sys.exit('Accuracy gate failed, nothing published:\n  ' + '\n  '.join(failures))
 
+    print("\n=== Without the most-liked games ===", flush=True)
+    results['off_giants'] = {'random_split': off_giants(random_folds, tuned),
+                             'temporal_split': off_giants([temporal], tuned)}
+    for split, r in results['off_giants'].items():
+        v = r['versus_popularity']
+        print(f"  {split}: popularity {r['Popularity']['ndcg'][0]:.4f}  served {r['EASE']['ndcg'][0]:.4f}  "
+              f"{v['diff']:+.4f} [{v['lo']:+.4f}, {v['hi']:+.4f}]  games shown "
+              f"{r['Popularity']['games_shown']:.0f} / {r['EASE']['games_shown']:.0f}")
+
     # How flattering was scoring against 99 random games? Same model, same players.
     fold, models = random_runs[0]
     results['protocol'] = {}
@@ -288,6 +345,10 @@ def main():
     liked = items_by_user(data.df, positive_only=True)
     save_model(ease.B, TOPK_WEIGHTS, live.prior, liked, known, data)
     dump_embedding_projection(item_vectors(ease.B), data.games)
+    shown = games_shown(data, live, everything, known)
+    build_map(ease.B, data.games, np.asarray(everything.sum(axis=0)).ravel(), shown)
+    results['games_shown'] = {k: len(v) for k, v in shown.items()}
+    print('  games ever shown:', results['games_shown'])
 
     names = [g['app_name'] or g['title'] or f'item {i}' for i, g in data.games.iterrows()]
     users = np.random.RandomState(RANDOM_SEED).choice(data.n_users, EXPLAIN_USERS, replace=False).tolist()

@@ -77,6 +77,11 @@ def parse_count(value):
         return None
 
 
+def parse_giants(value):
+    """'show' (default) mixes the most-liked games in, 'split' lists them apart."""
+    return {'show': False, 'split': True}.get(value) if isinstance(value, str) else None
+
+
 # ----------------------------------------------------------------- API
 
 @app.errorhandler(HTTPException)
@@ -107,7 +112,10 @@ def api_recommend(user_id):
     n = parse_count(request.args.get('n', '10'))
     if n is None:
         return bad_request('n must be a whole number.')
-    body = get_recommender().for_player(user_id, n)
+    split = parse_giants(request.args.get('giants', 'show'))
+    if split is None:
+        return bad_request('giants must be "show" or "split".')
+    body = get_recommender().for_player(user_id, n, split)
     if body is None:
         # The id is not repeated back: the page inserts this message as HTML.
         return jsonify({'error': 'That player is not in the training data.'}), 404
@@ -116,7 +124,10 @@ def api_recommend(user_id):
 
 @app.post('/api/recommend')
 def api_recommend_from_games():
-    """Top-n for any list of games: {"items": [item_idx, ...], "n": 10}."""
+    """Top-n for any list of games: {"items": [item_idx, ...], "n": 10}.
+
+    Optional: "hidden", games never to suggest, and "giants": "split".
+    """
     body = request.get_json(silent=True)
     if not isinstance(body, dict):
         return bad_request('Send a JSON object with an "items" list.')
@@ -126,10 +137,16 @@ def api_recommend_from_games():
     items = body.get('items')
     if not isinstance(items, list) or not 1 <= len(items) <= MAX_PICKS:
         return bad_request(f'items must list between 1 and {MAX_PICKS} games.')
+    hidden = body.get('hidden', [])
+    if not isinstance(hidden, list) or len(hidden) > MAX_PICKS:
+        return bad_request(f'hidden must be a list of up to {MAX_PICKS} games.')
+    split = parse_giants(body.get('giants', 'show'))
+    if split is None:
+        return bad_request('giants must be "show" or "split".')
     rec = get_recommender()
-    if not all(type(i) is int and 0 <= i < len(rec.catalog) for i in items):
-        return bad_request('items must be item_idx values from /api/games.')
-    return jsonify(rec.for_games(items, n))
+    if not all(type(i) is int and 0 <= i < len(rec.catalog) for i in items + hidden):
+        return bad_request('items and hidden must be item_idx values from /api/games.')
+    return jsonify(rec.for_games(items, n, hidden, split))
 
 
 @app.get('/api/games')

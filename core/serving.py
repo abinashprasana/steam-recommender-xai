@@ -28,6 +28,15 @@ SAMPLE_PLAYERS = 12
 SAMPLE_MIN_LIBRARY = 6
 # Reviews a game must earn before its own positive rate outweighs the average.
 RATE_SMOOTHING = 10
+# The most-liked games. Almost every plain recommendation is one of these, so the
+# site lists them apart from the rest.
+N_GIANTS = 41
+GIANTS_SHOWN = 3
+
+
+def find_giants(likes):
+    """Indices of the most-liked games, most liked first."""
+    return np.argsort(-np.asarray(likes), kind='stable')[:N_GIANTS]
 
 
 def star_name(user_id):
@@ -51,6 +60,8 @@ class Recommender:
         average = sum(g['liked'] for g in self.catalog) / max(total, 1)
         self._rate = [(g['liked'] + RATE_SMOOTHING * average) / (g['reviews'] + RATE_SMOOTHING)
                       for g in self.catalog]
+        self.giants = set(find_giants([g['liked'] for g in self.catalog]).tolist())
+        self._rest = set(range(len(self.catalog))) - self.giants
         self.players = self._sample_players()
         self._display = {p['id']: p['display'] for p in self.players}
 
@@ -107,22 +118,35 @@ class Recommender:
     def _library(self, items):
         return [{'idx': i, 'name': self.catalog[i]['name']} for i in items]
 
-    def for_player(self, user_id, n):
+    def _recommend(self, liked, known, n, split):
+        """The answer's lists. split keeps the giants out of the main one."""
+        if not split:
+            return {'recommendations': self._finish(self.explainer.recommend(liked, known, n))}
+        return {
+            'recommendations': self._finish(self.explainer.recommend(liked, known, n, self.giants)),
+            'giants': self._finish(self.explainer.recommend(liked, known, GIANTS_SHOWN, self._rest)),
+        }
+
+    def for_player(self, user_id, n, split=False):
         """Recommendations for a player in the data, or None if there is no such player."""
         u = self.user_index.get(user_id)
         if u is None:
             return None
         known = self._row(self._known, u)
+        liked = self._row(self._liked, u)
         return {'user_id': user_id, 'display': self.display_name(user_id),
-                'history': self._library(known),
-                'recommendations': self._finish(
-                    self.explainer.recommend(self._row(self._liked, u), known, n))}
+                'history': self._library(known), 'liked': liked,
+                **self._recommend(liked, known, n, split)}
 
-    def for_games(self, items, n):
-        """Recommendations from a list of liked games, for anyone."""
+    def for_games(self, items, n, hidden=(), split=False):
+        """Recommendations from a list of liked games, for anyone.
+
+        hidden: games never to suggest, such as one the visitor has just switched
+        off to see what changes.
+        """
         items = sorted(set(items))
         return {'user_id': '', 'display': 'Your picks', 'history': self._library(items),
-                'recommendations': self._finish(self.explainer.recommend(items, items, n))}
+                'liked': items, **self._recommend(items, set(items) | set(hidden), n, split)}
 
     def cold_start(self, genres, n=12):
         """Best-reviewed games in the chosen genres.

@@ -30,10 +30,14 @@ class Explainer:
         self.prior = prior
         self.names = names
 
-    def recommend(self, liked, known, n=10):
-        """Top-n for a list of liked games, each with its explanation."""
+    def recommend(self, liked, known, n=10, hide=()):
+        """Top-n for a list of liked games, each with its explanation.
+
+        hide: further games to leave out. They stay out of every counterfactual
+        too, so a replacement is always one the same list could have shown.
+        """
         liked = np.asarray(sorted(set(liked)), dtype=np.int64)
-        hidden = np.asarray(sorted(set(known) | set(liked.tolist())), dtype=np.int64)
+        hidden = np.asarray(sorted(set(known) | set(liked.tolist()) | set(hide)), dtype=np.int64)
         base = self.B[liked].sum(axis=0) + self.prior
         base[hidden] = -np.inf
         targets = top_k(base[None], n)[0]
@@ -96,6 +100,8 @@ class Explainer:
                 'replacement': {'item_idx': replacement, 'name': self.names[replacement]},
             },
             'history_share': history / total if total > 0 else 0.0,
+            'support': [{'item_idx': int(liked[x]), 'weight': float(w[x])}
+                        for x in np.argsort(-w, kind='stable') if w[x] > 0],
         }
         out['explanation'] = render_explanation(out)
         return out
