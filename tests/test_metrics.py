@@ -6,8 +6,10 @@ from scipy.sparse import csr_matrix
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
-from core.evaluation import ndcg_at_k, map_at_k, recall_at_k, hit_rate_at_k, gini
-from core.baselines import EASE, PopularityRecommender, ItemKNN
+from core.evaluation import (ndcg_at_k, map_at_k, recall_at_k, hit_rate_at_k, gini, holm,
+                             evaluate_users, paired_bootstrap)
+from core.baselines import EASE, Boosted, PopularityRecommender, ItemKNN, Scorer, keep_strongest
+from core.tuning import pick_boost
 
 
 def test_perfect_ranking_scores_one():
@@ -86,4 +88,66 @@ def test_popularity_is_identical_for_every_user():
 
 def test_itemknn_zero_self_similarity():
     m = ItemKNN(topk=None).fit(_toy_csr())
-    assert np.allclose(np.diag(m.sim), 0.0)
+    assert np.allclose(np.diag(m.B), 0.0)
+
+
+class Fixed(Scorer):
+    def __init__(self, S):
+        self.S = S
+
+    def score_users(self, users):
+        return self.S[users]
+
+
+def test_batched_harness_agrees_with_the_scalar_definitions():
+    rng = np.random.RandomState(0)
+    S = rng.rand(30, 50)
+    known = {u: set(rng.choice(50, 5, replace=False).tolist()) for u in range(30)}
+    relevant = {u: set(rng.choice(50, rng.randint(1, 15), replace=False).tolist()) - known[u] or {49}
+                for u in range(30)}
+    known = {u: known[u] - relevant[u] for u in known}
+    got, counts = evaluate_users(Fixed(S), list(range(30)), relevant, known, 50, batch=7)
+    for u in range(30):
+        ranked = [i for i in np.argsort(-S[u]) if i not in known[u]]
+        assert got['NDCG@10'][u] == pytest.approx(ndcg_at_k(ranked, relevant[u]))
+        assert got['MAP@10'][u] == pytest.approx(map_at_k(ranked, relevant[u]))
+        assert got['Recall@10'][u] == pytest.approx(recall_at_k(ranked, relevant[u]))
+        assert got['HitRate@10'][u] == hit_rate_at_k(ranked, relevant[u])
+    assert counts.sum() == 300
+
+
+def test_boost_serves_popular_games_to_a_player_with_no_history():
+    csr = csr_matrix(np.array([[1, 1, 0], [0, 1, 0], [0, 0, 0]], dtype=np.float32))
+    model = Boosted(EASE(reg=1.0).fit(csr), csr, 0.1)
+    assert int(np.argmax(model.score_all(2))) == 1
+
+
+def test_keep_strongest_keeps_large_negative_weights():
+    B = np.array([[0.0, 0.1], [-0.9, 0.0], [0.2, 0.5]], dtype=np.float32)
+    assert np.array_equal(keep_strongest(B, 1), np.array([[0, 0], [-0.9, 0], [0, 0.5]], dtype=np.float32))
+
+
+def test_bootstrap_separates_a_real_gain_from_noise():
+    rng = np.random.RandomState(1)
+    noise = rng.randn(2000)
+    assert paired_bootstrap(noise + 0.2)['lo'] > 0
+    level = paired_bootstrap(noise - noise.mean())
+    assert level['lo'] < 0 < level['hi'] and level['p'] > 0.5
+
+
+def test_holm_adjustment():
+    assert holm([0.01, 0.04, 0.03]) == pytest.approx([0.03, 0.06, 0.06])
+
+
+def _row(boost, cov, rnd_lo, tmp_hi, score):
+    return {'boost': boost, 'coverage': cov, 'random': {'lo': rnd_lo}, 'temporal': {'hi': tmp_hi},
+            'score': score}
+
+
+def test_boost_rule_prefers_variety_only_among_accurate_settings():
+    rows = [_row(0.0, 0.4, -0.01, -0.01, 0.9), _row(0.02, 0.2, 0.001, 0.01, 1.0),
+            _row(0.1, 0.05, 0.004, 0.02, 1.1)]
+    assert pick_boost(rows)[0]['boost'] == 0.02
+    assert pick_boost(rows)[1] is True
+    fallback, met = pick_boost([rows[0], _row(0.1, 0.05, -0.001, 0.02, 1.1)])
+    assert fallback['boost'] == 0.1 and met is False

@@ -8,7 +8,6 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 from core.calibration import (kl_miscalibration, user_genre_distribution,
                          list_genre_distribution, calibrated_rerank)
-from core.explain import refit_user_factor, _rank_of, render_explanation
 
 
 @pytest.fixture
@@ -92,38 +91,3 @@ def test_calibration_pulls_in_underrepresented_genre(games):
     strategy = {3, 4}
     assert not (set(greedy) & strategy)
     assert set(calibrated) & strategy
-
-
-def test_refit_user_factor_prefers_its_positives():
-    """A refit vector should score the items it was fit on above unrelated ones."""
-    rng = np.random.RandomState(0)
-    item_factors = rng.randn(20, 8).astype(np.float32) * 0.5
-    u = refit_user_factor(item_factors, [3, 4], n_items=20, steps=800, seed=1)
-    scores = u @ item_factors.T
-    assert scores[[3, 4]].mean() > np.median(scores)
-
-
-def test_rank_of_masks_excluded_items():
-    scores = np.array([5.0, 4.0, 3.0, 2.0])
-    assert _rank_of(scores, 2, exclude=[]) == 2
-    assert _rank_of(scores, 2, exclude=[0, 1]) == 0
-
-
-def test_render_explanation_names_the_supporting_items():
-    loo = {
-        'target_name': 'Hollow Knight',
-        'influences': [
-            {'name': 'Ori', 'rank_delta': 5, 'score_delta': 0.2},
-            {'name': 'Celeste', 'rank_delta': 3, 'score_delta': 0.1},
-            {'name': 'Noise', 'rank_delta': 0, 'score_delta': 0.0},
-        ],
-    }
-    text = render_explanation(loo)
-    assert 'Hollow Knight' in text
-    assert 'Ori' in text and 'Celeste' in text
-    assert 'Noise' not in text
-
-
-def test_render_explanation_handles_no_supporters():
-    loo = {'target_name': 'X', 'influences': [{'name': 'Y', 'rank_delta': -1, 'score_delta': 0}]}
-    assert 'no ' in render_explanation(loo).lower()

@@ -1,4 +1,4 @@
-"""One evaluation harness that every strategy passes through.
+"""One evaluation harness that every model passes through.
 
 The flaw this replaces: train.py printed "Evaluating hybrid recommender" while the
 scoring loop called bpr.score_all() directly, so the reported NDCG/MAP described
@@ -75,90 +75,99 @@ def gini(counts, n_items):
     return float((2 * (index * x).sum()) / (n * x.sum()) - (n + 1) / n)
 
 
-def select_users(test_relevant, max_users=None, seed=42):
-    """Pick the evaluation cohort once, so every model is scored on the same users.
-
-    This matters for more than fairness of the accuracy columns: Coverage counts
-    distinct recommended items, so it rises purely with the number of users
-    evaluated. Scoring one model on 200 users and another on 1500 makes their
-    Coverage figures incomparable even though they sit in the same column.
-    """
-    uids = sorted(test_relevant.keys())
-    if max_users is not None and len(uids) > max_users:
-        rng = np.random.RandomState(seed)
-        uids = sorted(rng.choice(uids, size=max_users, replace=False).tolist())
-    return uids
+def _discounts(k):
+    return 1.0 / np.log2(np.arange(2, k + 2))
 
 
-def evaluate_model(scorer, train_by_user, test_relevant, n_items, k=10,
-                   mode='full', n_negatives=99, seed=42, max_users=None,
-                   users=None):
-    """Evaluate any object exposing score_all(user_idx).
-
-    mode='full'    -- rank the entire catalogue with training items masked. This is
-                      the honest protocol and is tractable here (n_items ~ 2.8k).
-    mode='sampled' -- rank relevant items against n_negatives sampled negatives.
-                      Kept only so the optimism of the original protocol can be
-                      quantified rather than assumed.
-    """
-    rng = np.random.RandomState(seed)
-    uids = users if users is not None else select_users(test_relevant, max_users, seed)
-
-    ndcgs, maps, recalls, hits = [], [], [], []
-    rec_counts, rec_set = {}, set()
-
-    for uid in uids:
-        relevant = test_relevant[uid]
-        if not relevant:
-            continue
-        seen = set(train_by_user.get(uid, []))
-        scores = np.asarray(scorer.score_all(uid), dtype=np.float64).copy()
-
-        if mode == 'full':
-            scores[list(seen)] = -np.inf
-            top = np.argpartition(-scores, min(k, len(scores) - 1))[:k]
-            ranked = list(top[np.argsort(-scores[top])])
-        else:
-            pool_excl = seen | relevant
-            available = np.setdiff1d(np.arange(n_items), np.fromiter(pool_excl, int),
-                                     assume_unique=False)
-            if len(available) < n_negatives:
-                continue
-            negs = rng.choice(available, size=n_negatives, replace=False)
-            pool = np.concatenate([np.fromiter(relevant, int), negs])
-            ranked = list(pool[np.argsort(-scores[pool])])
-
-        ndcgs.append(ndcg_at_k(ranked, relevant, k))
-        maps.append(map_at_k(ranked, relevant, k))
-        recalls.append(recall_at_k(ranked, relevant, k))
-        hits.append(hit_rate_at_k(ranked, relevant, k))
-
-        for it in ranked[:k]:
-            rec_counts[it] = rec_counts.get(it, 0) + 1
-            rec_set.add(it)
-
+def rank_metrics(hits, n_relevant):
+    """Per-user metrics from a (users, k) hit matrix. Agrees with the scalar
+    functions above, which stay as the readable definition."""
+    k = hits.shape[1]
+    disc = _discounts(k)
+    ideal = np.cumsum(disc)[np.minimum(n_relevant, k) - 1]
+    precision = np.cumsum(hits, axis=1) / np.arange(1, k + 1)
     return {
-        f'NDCG@{k}': float(np.mean(ndcgs)) if ndcgs else 0.0,
-        f'MAP@{k}': float(np.mean(maps)) if maps else 0.0,
-        f'Recall@{k}': float(np.mean(recalls)) if recalls else 0.0,
-        f'HitRate@{k}': float(np.mean(hits)) if hits else 0.0,
-        'Coverage': coverage(rec_set, n_items),
-        'Gini': gini(rec_counts, n_items),
-        'n_users_evaluated': len(ndcgs),
+        f'NDCG@{k}': hits @ disc / ideal,
+        f'MAP@{k}': (precision * hits).sum(axis=1) / np.minimum(n_relevant, k),
+        f'Recall@{k}': hits.sum(axis=1) / n_relevant,
+        f'HitRate@{k}': (hits.sum(axis=1) > 0).astype(np.float64),
     }
 
 
-def mean_ci(values, alpha=0.05):
-    """Mean with a 95% confidence interval across seeds.
+def top_k(scores, k):
+    """Best k columns per row, best first. Ties break by index, so runs repeat."""
+    part = np.sort(np.argpartition(-scores, k - 1, axis=1)[:, :k], axis=1)
+    order = np.argsort(-np.take_along_axis(scores, part, 1), axis=1, kind='stable')
+    return np.take_along_axis(part, order, 1)
 
-    Uses the t quantile rather than 1.96. With 3 seeds the correct multiplier is
-    4.30, not 1.96 -- reporting the normal quantile on a handful of runs would
-    understate the interval by more than half, which is exactly the kind of
-    overconfidence this project is meant to avoid.
+
+def evaluate_users(model, users, relevant, known, n_items, k=10, mode='full',
+                   n_negatives=99, seed=42, batch=1000):
+    """Score every listed user. Returns ({metric: per-user array}, counts per game).
+
+    mode='full'    -- rank the entire catalogue with already-known games masked.
+    mode='sampled' -- rank relevant games against n_negatives random ones. Kept
+                      only so the optimism of that protocol can be measured.
     """
+    rng = np.random.RandomState(seed)
+    parts, counts = [], np.zeros(n_items, dtype=np.int64)
+    for start in range(0, len(users), batch):
+        chunk = users[start:start + batch]
+        S = np.array(model.score_users(chunk), dtype=np.float64)
+        R = np.zeros(S.shape, dtype=bool)
+        for row, u in enumerate(chunk):
+            R[row, list(relevant[u])] = True
+            seen = list(known.get(u, ()))
+            S[row, seen] = -np.inf
+            if mode == 'sampled':
+                free = np.ones(n_items, dtype=bool)
+                free[seen] = False
+                free[R[row]] = False
+                keep = rng.choice(np.flatnonzero(free), size=n_negatives, replace=False)
+                free[keep] = False
+                S[row, free] = -np.inf
+        top = top_k(S, k)
+        parts.append(rank_metrics(np.take_along_axis(R, top, 1).astype(np.float64), R.sum(axis=1)))
+        counts += np.bincount(top.ravel(), minlength=n_items)
+    return {m: np.concatenate([p[m] for p in parts]) for m in parts[0]}, counts
+
+
+def spread(counts):
+    n = len(counts)
+    return {'Coverage': coverage(np.flatnonzero(counts), n),
+            'Gini': gini({i: c for i, c in enumerate(counts) if c}, n)}
+
+
+def mean_ci(values):
+    """Mean with a 95% interval across players (or explanations)."""
     a = np.asarray(values, dtype=np.float64)
     if len(a) < 2:
         return (float(a.mean()) if len(a) else 0.0), 0.0
-    from scipy import stats
-    t = float(stats.t.ppf(1 - alpha / 2, len(a) - 1))
-    return float(a.mean()), float(t * a.std(ddof=1) / np.sqrt(len(a)))
+    return float(a.mean()), float(1.96 * a.std(ddof=1) / np.sqrt(len(a)))
+
+
+def paired_bootstrap(diff, n_boot=5000, seed=0):
+    """Mean per-player difference between two models, with its 95% interval and a
+    two-sided p-value. Resamples players, so both models see the same draw.
+
+    Ihemelandu and Ekstrand (SIGIR 2023) found the bootstrap and t-test keep
+    their error rate at this sample size where Wilcoxon and sign tests do not.
+    """
+    d = np.asarray(diff, dtype=np.float64)
+    rng = np.random.RandomState(seed)
+    means = np.concatenate([d[rng.randint(len(d), size=(250, len(d)))].mean(axis=1)
+                            for _ in range(n_boot // 250)])
+    lo, hi = np.percentile(means, [2.5, 97.5])
+    tail = min((means <= 0).mean(), (means >= 0).mean())
+    return {'diff': float(d.mean()), 'lo': float(lo), 'hi': float(hi),
+            'p': float(min(1.0, 2 * max(tail, 1 / len(means))))}
+
+
+def holm(pvalues):
+    """Holm step-down adjustment for testing several models against one baseline."""
+    p = np.asarray(pvalues, dtype=np.float64)
+    order = np.argsort(p)
+    adjusted = np.maximum.accumulate(p[order] * np.arange(len(p), 0, -1))
+    out = np.empty_like(p)
+    out[order] = np.minimum(adjusted, 1.0)
+    return out.tolist()

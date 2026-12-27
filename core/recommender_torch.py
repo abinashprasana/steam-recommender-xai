@@ -17,12 +17,14 @@ import torch
 import torch.nn as nn
 from tqdm import tqdm
 
+from core.baselines import Scorer
 
-class BPRTorch(nn.Module):
+
+class BPRTorch(nn.Module, Scorer):
     """Matrix factorization trained with the pairwise BPR objective.
 
-    Exposes score_all(user_idx) so it drops into the same evaluation harness,
-    explainer, and re-rankers as every other model in the project.
+    optimizer='sgd' sums the loss over a batch, so lr means what it means in the
+    one-triplet-at-a-time reference; 'adam' averages it.
     """
 
     # Same 50 epochs as the NumPy class, so the two are directly comparable. The
@@ -31,12 +33,13 @@ class BPRTorch(nn.Module):
     # parity in the same number of epochs. Parity against NumPy is what tuned it.
     def __init__(self, n_users, n_items, factors=64, learning_rate=0.01,
                  regularization=0.01, iterations=50, batch_size=1024,
-                 random_state=42, device='cpu'):
+                 random_state=42, device='cpu', optimizer='adam'):
         super().__init__()
         self.n_users, self.n_items, self.factors = n_users, n_items, factors
         self.lr, self.reg, self.iterations = learning_rate, regularization, iterations
         self.batch_size, self.random_state = batch_size, random_state
         self.device = torch.device(device)
+        self.optimizer = optimizer
 
         torch.manual_seed(random_state)
         self.user_emb = nn.Embedding(n_users, factors)
@@ -48,6 +51,10 @@ class BPRTorch(nn.Module):
     def forward(self, u, i, j):
         ue, ie, je = self.user_emb(u), self.item_emb(i), self.item_emb(j)
         return (ue * ie).sum(1) - (ue * je).sum(1), (ue, ie, je)
+
+    def loss(self, diff, ue, ie, je):
+        l2 = 0.5 * (ue.pow(2).sum() + ie.pow(2).sum() + je.pow(2).sum())
+        return -nn.functional.logsigmoid(diff).sum() + self.reg * l2
 
     def _sample(self, rng, indptr, indices, active, pos_codes, n):
         """Vectorised triplet sampling.
@@ -94,7 +101,8 @@ class BPRTorch(nn.Module):
         # and walks untouched rows toward zero at roughly lr per step, which wiped
         # out the table and left the model scoring at chance. The NumPy reference
         # penalises only the sampled u/i/j, so the L2 is applied per batch below.
-        opt = torch.optim.Adam(self.parameters(), lr=self.lr)
+        sgd = self.optimizer == 'sgd'
+        opt = (torch.optim.SGD if sgd else torch.optim.Adam)(self.parameters(), lr=self.lr)
 
         loop = tqdm(range(self.iterations), desc="BPR(torch)") if verbose else range(self.iterations)
         for _ in loop:
@@ -110,8 +118,9 @@ class BPRTorch(nn.Module):
 
                 opt.zero_grad()
                 diff, (ue, ie, je) = self(u, i, j)
-                l2 = (ue.pow(2).sum() + ie.pow(2).sum() + je.pow(2).sum()) / u.shape[0]
-                loss = -nn.functional.logsigmoid(diff).mean() + self.reg * l2
+                loss = self.loss(diff, ue, ie, je)
+                if not sgd:
+                    loss = loss / u.shape[0]
                 loss.backward()
                 opt.step()
 
@@ -125,7 +134,5 @@ class BPRTorch(nn.Module):
     def item_factors(self):
         return self.item_emb.weight.detach().cpu().numpy()
 
-    def score_all(self, user_idx):
-        with torch.no_grad():
-            u = torch.as_tensor([user_idx], dtype=torch.long, device=self.device)
-            return (self.user_emb(u) @ self.item_emb.weight.T).squeeze(0).cpu().numpy()
+    def score_users(self, users):
+        return self.user_factors[users] @ self.item_factors.T

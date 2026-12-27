@@ -2,7 +2,7 @@
 
 These run on a small synthetic dataset with planted structure so they stay fast
 enough for the normal test loop. The full-scale parity check against real data
-lives in train.py, which compares NDCG@10 between the two implementations.
+is `python train.py --parity`.
 """
 import os
 import sys
@@ -75,3 +75,16 @@ def test_score_all_shape_and_factor_accessors():
     assert m.score_all(0).shape == (40,)
     assert m.user_factors.shape == (60, 16)
     assert m.item_factors.shape == (40, 16)
+
+
+def test_one_sgd_step_matches_the_reference_gradient():
+    """Same loss, same update: a batch of one must move the factors exactly as the
+    hand-written gradient does."""
+    m = BPRTorch(1, 2, factors=4, learning_rate=0.1, regularization=0.05, random_state=3, optimizer='sgd')
+    U, V = m.user_factors.copy(), m.item_factors.copy()
+    diff, (ue, ie, je) = m(torch.tensor([0]), torch.tensor([0]), torch.tensor([1]))
+    m.loss(diff, ue, ie, je).backward()
+    torch.optim.SGD(m.parameters(), lr=0.1).step()
+    g = 1.0 / (1.0 + np.exp(U[0] @ (V[0] - V[1])))
+    assert np.allclose(m.user_factors[0], U[0] + 0.1 * (g * (V[0] - V[1]) - 0.05 * U[0]), atol=1e-6)
+    assert np.allclose(m.item_factors[0], V[0] + 0.1 * (g * U[0] - 0.05 * V[0]), atol=1e-6)

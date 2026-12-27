@@ -1,186 +1,179 @@
-"""Pipeline orchestrator.
+"""Train, evaluate and publish: writes results.json, the figures in static/ and
+the model files in artifacts/.
 
-Every model is scored through the same harness in evaluation.py, so a number in
-the results table always describes the model named beside it. The previous
-version printed "Evaluating hybrid recommender" while scoring plain BPR, which
-made the headline metrics describe a model the report never discussed.
+    python train.py               everything, as published
+    python train.py --parity      also compare the two BPR implementations (slow)
+
+Settings come from tuned.json, chosen on validation data by `python -m core.tuning`.
+Every model is scored through core/evaluation.py, so a number in the results table
+always describes the model named beside it.
 """
-import os
-import json
 import argparse
-import numpy as np
+import json
+import os
+import sys
+
 import matplotlib
 matplotlib.use('Agg')
 import matplotlib.pyplot as plt
-from core import plotstyle
-plotstyle.apply()
-from sklearn.model_selection import train_test_split as sk_split
+import numpy as np
+from joblib import Parallel, delayed
 from sklearn.ensemble import RandomForestClassifier
+from sklearn.model_selection import train_test_split
 
-from core.data import prepare_data, RANDOM_SEED
-from core.recommender import BayesianPersonalizedRanking, HybridRecommender
-from core.recommender_torch import BPRTorch
-from core.baselines import build_csr, PopularityRecommender, ItemKNN, EASE
-from core.calibration import CalibratedRecommender, user_genre_distribution, \
-    list_genre_distribution, kl_miscalibration, calibrated_rerank
-from core.evaluation import evaluate_model, mean_ci, select_users
-from core.explain import CounterfactualExplainer, faithfulness_report, render_explanation
-from core.persistence import save_artifacts, dump_embedding_projection, ARTIFACT_PATH
-from core.xai import run_xai
+from core import plotstyle
+from core.baselines import (EASE, Boosted, ItemKNN, PopularityRecommender, build_csr,
+                            keep_strongest, popularity)
 from core.bias import run_bias_analysis
+from core.calibration import (CalibratedRecommender, build_genre_map, calibrated_rerank,
+                              kl_miscalibration, list_genre_distribution, user_genre_distribution)
+from core.data import RANDOM_SEED, items_by_user, load_dataset, make_split, make_temporal_split
+from core.evaluation import evaluate_users, holm, mean_ci, paired_bootstrap, spread
+from core.explain import Explainer, explanation_report
+from core.persistence import ARTIFACT_DIR, dump_embedding_projection, save_model
+from core.recommender import BayesianPersonalizedRanking, ContentRecommender, HybridRecommender
+from core.tuning import SPLIT_SEEDS, TUNED_PATH, Fold, fit_bpr
+from core.xai import run_xai
 
-SEEDS = [42, 7, 13, 21, 99]
+plotstyle.apply()
+
 K = 10
+TOPK_WEIGHTS = 200
+BPR_SEEDS = [42, 7, 13]
+CALIBRATION_USERS = 300
+EXPLAIN_USERS = 500
+BIAS_USERS = 300
+LAMBDAS = [0.0, 0.25, 0.5, 0.75, 1.0]
 
 
-def relevance_map(test_df):
-    return test_df[test_df['recommend'] == 1].groupby('user_idx')['item_idx'].apply(set).to_dict()
+def test_folds(data):
+    """Final folds: fit on train + validation, score the test part once."""
+    import pandas as pd
+    fold = lambda parts: Fold(data, pd.concat(parts[:2]), parts[2])
+    return [fold(make_split(data.df, s)) for s in SPLIT_SEEDS], fold(make_temporal_split(data.df))
 
 
-def evaluate_split(bundle, seeds, eval_users, calib_users, quick=False):
-    """Evaluate every model on one split. Returns {model_name: {metric: (mean, ci)}}."""
-    csr = build_csr(bundle.train_df, bundle.n_users, bundle.n_items)
-    train_by_user = bundle.train_df.groupby('user_idx')['item_idx'].apply(list).to_dict()
-    test_rel = relevance_map(bundle.test_df)
+class Trimmed(EASE):
+    """EASE as it is served: only the strongest weights feeding each game."""
 
-    # One cohort for every model in this split. Coverage counts distinct
-    # recommended items, so it scales with cohort size -- evaluating models on
-    # different cohorts would put incomparable numbers in the same column.
-    cohort = select_users(test_rel, max_users=eval_users, seed=RANDOM_SEED)
-    print(f"  evaluation cohort: {len(cohort)} users (shared by all models)")
+    def fit(self, csr):
+        super().fit(csr)
+        self.B = keep_strongest(self.B, TOPK_WEIGHTS)
+        return self
 
-    def ev(model, mode='full'):
-        return evaluate_model(model, train_by_user, test_rel, bundle.n_items,
-                              k=K, mode=mode, users=cohort)
 
+def build_models(fold, bpr, data, tuned):
+    content = ContentRecommender(data.item_feat_df).fit(fold.csr)
+    ease = Trimmed(tuned['EASE']['reg']).fit(fold.csr)
+    live = Boosted(ease, fold.csr, tuned['EASE']['boost'])
+    knn = ItemKNN(shrink=tuned['ItemKNN']['shrink']).fit(fold.csr)
+    liked = {u: fold.csr[u].indices.tolist() for u in fold.users}
+    return {
+        'Popularity': PopularityRecommender().fit(fold.csr),
+        'ItemKNN': Boosted(knn, fold.csr, tuned['ItemKNN']['boost']),
+        'EASE': live,
+        'BPR': bpr,
+        'Hybrid': HybridRecommender(bpr, content, tuned['Hybrid']['alpha']),
+        'Content': content,
+        'Calibrated': CalibratedRecommender(live, build_genre_map(data.games), liked, data.n_items,
+                                            lam=0.5, n=K, known=fold.known),
+        'EASE without boost': ease,
+        'BPR with boost': Boosted(bpr, fold.csr, tuned['BPR_boost']),
+    }
+
+
+ABLATIONS = ('EASE without boost', 'BPR with boost')
+
+
+def evaluate_runs(runs):
+    """runs: [(fold, models)] over the same players, differing in split or BPR seed.
+
+    Each player's metrics are averaged over the runs first, so the interval
+    describes variation between players and no player counts more than once.
+    """
+    per_user, extra = {}, {}
+    for fold, models in runs:
+        for name, model in models.items():
+            metrics, counts = fold.evaluate(model)
+            per_user.setdefault(name, []).append(metrics)
+            extra.setdefault(name, []).append(spread(counts))
+    averaged = {name: {m: np.mean([r[m] for r in rs], axis=0) for m in rs[0]}
+                for name, rs in per_user.items()}
     table = {}
-
-    # Deterministic models: closed-form or count-based, so repeated seeds would
-    # produce identical numbers. Reported with a zero-width interval, not faked.
-    print("  Popularity ...")
-    table['Popularity'] = {m: (v, 0.0) for m, v in ev(PopularityRecommender().fit(csr)).items()}
-    print("  ItemKNN ...")
-    table['ItemKNN'] = {m: (v, 0.0) for m, v in ev(ItemKNN(topk=200).fit(csr)).items()}
-    print("  EASE ...")
-    table['EASE'] = {m: (v, 0.0) for m, v in ev(EASE(reg=250.0).fit(csr)).items()}
-
-    # Stochastic models across seeds.
-    runs = {'BPR': [], 'Hybrid': [], 'Content': []}
-    last_bpr = None
-    for seed in seeds:
-        print(f"  BPR(torch) seed={seed} ...")
-        bpr = BPRTorch(bundle.n_users, bundle.n_items, factors=64, learning_rate=0.01,
-                       regularization=0.01, iterations=50, random_state=seed).fit(csr, verbose=False)
-        last_bpr = bpr
-        runs['BPR'].append(ev(bpr))
-
-        hyb = HybridRecommender(bpr, bundle.item_feat_df, bundle.train_df,
-                                bundle.games_in_use, bundle.n_users, bundle.n_items)
-        runs['Hybrid'].append(ev(hyb))
-        runs['Content'].append(ev(ContentOnly(hyb, bundle.n_items)))
-
-    for name, rs in runs.items():
-        table[name] = {m: mean_ci([r[m] for r in rs]) for m in rs[0]}
-
-    # Calibrated re-ranking is a greedy per-user search, so it is evaluated on a
-    # subsample. The sample size is reported rather than hidden.
-    if not quick:
-        print("  Calibrated (lambda=0.5) ...")
-        hyb = HybridRecommender(last_bpr, bundle.item_feat_df, bundle.train_df,
-                                bundle.games_in_use, bundle.n_users, bundle.n_items)
-        cal = CalibratedRecommender(hyb, bundle.games_in_use, train_by_user,
-                                    bundle.n_items, lam=0.5, n=K)
-        table['Calibrated'] = {m: (v, 0.0) for m, v in ev(cal).items()}
-
-    return table, last_bpr, train_by_user, test_rel, csr, cohort
+    for name, metrics in averaged.items():
+        table[name] = {m: list(mean_ci(v)) for m, v in metrics.items()}
+        for m in ('Coverage', 'Gini'):
+            table[name][m] = [float(np.mean([e[m] for e in extra[name]])), 0.0]
+        table[name]['n_users_evaluated'] = [float(len(v)), 0.0]
+    return table, {name: m[f'NDCG@{K}'] for name, m in averaged.items()}
 
 
-class ContentOnly:
-    """Content-based half of the hybrid, exposed on its own for comparison."""
-
-    def __init__(self, hybrid, n_items):
-        self.hybrid = hybrid
-        self.n_items = n_items
-
-    def score_all(self, user_idx):
-        return self.hybrid.content_scores(user_idx, n=K)
+def compare(ndcg, baseline):
+    """Every model against one baseline, Holm-adjusted across the comparisons."""
+    names = [n for n in ndcg if n != baseline]
+    tests = [paired_bootstrap(ndcg[n] - ndcg[baseline]) for n in names]
+    for t, p in zip(tests, holm([t['p'] for t in tests])):
+        t['p_holm'] = p
+    return dict(zip(names, tests))
 
 
-def print_table(title, table):
-    metrics = [f'NDCG@{K}', f'MAP@{K}', f'Recall@{K}', f'HitRate@{K}', 'Coverage', 'Gini']
+def print_table(title, table, versus):
     print(f"\n{title}")
-    print('-' * 104)
-    print(f"{'Model':<14}" + ''.join(f"{m:>15}" for m in metrics))
-    print('-' * 104)
-    for name, row in table.items():
-        cells = []
-        for m in metrics:
-            mean, ci = row.get(m, (0.0, 0.0))
-            cells.append(f"{mean:.4f}+-{ci:.3f}" if ci else f"{mean:.4f}      ")
-        print(f"{name:<14}" + ''.join(f"{c:>15}" for c in cells))
-    print('-' * 104)
+    for name, row in sorted(table.items(), key=lambda t: -t[1][f'NDCG@{K}'][0]):
+        mean, ci = row[f'NDCG@{K}']
+        v = versus.get(name)
+        note = f"vs popularity {v['diff']:+.4f} [{v['lo']:+.4f}, {v['hi']:+.4f}] p={v['p_holm']:.4f}" if v else ''
+        print(f"  {name:<20} NDCG {mean:.4f} +-{ci:.4f}  coverage {row['Coverage'][0]:.3f}  {note}")
 
 
 def plot_comparison(table, path, title):
-    names = list(table.keys())
-    means = [table[n][f'NDCG@{K}'][0] for n in names]
-    cis = [table[n][f'NDCG@{K}'][1] for n in names]
-    cov = [table[n]['Coverage'][0] for n in names]
-
+    names = list(table)
     fig, axes = plt.subplots(1, 2, figsize=(15, 5.5))
-    axes[0].bar(names, means, yerr=cis, capsize=4, color=plotstyle.BLUE, edgecolor=plotstyle.BG)
+    axes[0].bar(names, [table[n][f'NDCG@{K}'][0] for n in names],
+                yerr=[table[n][f'NDCG@{K}'][1] for n in names],
+                capsize=4, color=plotstyle.BLUE, edgecolor=plotstyle.BG)
     axes[0].set_ylabel(f'NDCG@{K}')
     axes[0].set_title(f'Ranking accuracy ({title})')
-    axes[0].tick_params(axis='x', rotation=30)
-
-    axes[1].bar(names, cov, color=plotstyle.AMBER, edgecolor=plotstyle.BG)
+    axes[1].bar(names, [table[n]['Coverage'][0] for n in names], color=plotstyle.AMBER, edgecolor=plotstyle.BG)
     axes[1].set_ylabel('Catalogue coverage')
     axes[1].set_title(f'Share of catalogue ever recommended ({title})')
-    axes[1].tick_params(axis='x', rotation=30)
-
+    for ax in axes:
+        ax.tick_params(axis='x', rotation=30)
     plt.suptitle('Every model scored through the same harness', fontsize=13)
     plt.tight_layout()
     plt.savefig(path)
     plt.close()
 
 
-def calibration_sweep(hyb, bundle, train_by_user, test_rel, users, lams):
-    """Accuracy vs miscalibration as lambda sweeps. The curve is the result."""
+def calibration_sweep(fold, live, data):
+    """Accuracy against miscalibration as lambda sweeps. The curve is the result."""
+    users = np.random.RandomState(RANDOM_SEED).choice(fold.users, CALIBRATION_USERS, replace=False).tolist()
+    gmap = build_genre_map(data.games)
+    liked = {u: fold.csr[u].indices.tolist() for u in users}
+    raw = dict(zip(users, live.score_users(users)))
     out = []
-    for lam in lams:
-        cal = CalibratedRecommender(hyb, bundle.games_in_use, train_by_user,
-                                    bundle.n_items, lam=lam, n=K)
-        res = evaluate_model(cal, train_by_user, test_rel, bundle.n_items,
-                             k=K, mode='full', users=users)
-        mis = []
-        for uid in users:
-            hist = train_by_user.get(uid, [])
-            if not hist:
-                continue
-            p = user_genre_distribution(hist, bundle.games_in_use)
-            order = calibrated_rerank(hyb.score_all(uid), hist, bundle.games_in_use,
-                                      n=K, lam=lam, exclude=set(hist))
-            q = list_genre_distribution(order, bundle.games_in_use)
-            mis.append(kl_miscalibration(p, q))
-        out.append({'lambda': lam,
-                    f'NDCG@{K}': res[f'NDCG@{K}'],
-                    'miscalibration': float(np.mean(mis)) if mis else 0.0,
-                    'coverage': res['Coverage']})
-        print(f"    lambda={lam:.2f}  NDCG={res[f'NDCG@{K}']:.4f}  KL={out[-1]['miscalibration']:.4f}")
+    for lam in LAMBDAS:
+        model = CalibratedRecommender(live, gmap, liked, data.n_items, lam=lam, n=K, known=fold.known)
+        metrics, counts = evaluate_users(model, users, fold.relevant, fold.known, data.n_items)
+        miss = [kl_miscalibration(
+            user_genre_distribution(liked[u], gmap),
+            list_genre_distribution(calibrated_rerank(raw[u], liked[u], gmap, n=K, lam=lam,
+                                                      exclude=set(fold.known[u])), gmap))
+                for u in users]
+        out.append({'lambda': lam, f'NDCG@{K}': float(metrics[f'NDCG@{K}'].mean()),
+                    'miscalibration': float(np.mean(miss)), 'coverage': spread(counts)['Coverage']})
+        print(f"  lambda={lam:.2f}  NDCG={out[-1][f'NDCG@{K}']:.4f}  KL={out[-1]['miscalibration']:.4f}")
     return out
 
 
 def plot_calibration(sweep, path):
     lams = [s['lambda'] for s in sweep]
-    ndcg = [s[f'NDCG@{K}'] for s in sweep]
-    kl = [s['miscalibration'] for s in sweep]
-
     fig, ax1 = plt.subplots(figsize=(9, 5.5))
-    ax1.plot(lams, ndcg, marker='o', color=plotstyle.BLUE, linewidth=2, label=f'NDCG@{K}')
+    ax1.plot(lams, [s[f'NDCG@{K}'] for s in sweep], marker='o', color=plotstyle.BLUE, linewidth=2)
     ax1.set_xlabel('lambda  (0 = pure relevance, 1 = pure calibration)')
     ax1.set_ylabel(f'NDCG@{K}', color=plotstyle.BLUE)
     ax2 = ax1.twinx()
-    ax2.plot(lams, kl, marker='s', color=plotstyle.AMBER, linewidth=2, label='Miscalibration')
+    ax2.plot(lams, [s['miscalibration'] for s in sweep], marker='s', color=plotstyle.AMBER, linewidth=2)
     ax2.set_ylabel('KL miscalibration', color=plotstyle.AMBER)
     plt.title('Accuracy vs calibration trade-off (Steck 2018)')
     fig.tight_layout()
@@ -188,137 +181,137 @@ def plot_calibration(sweep, path):
     plt.close()
 
 
+def accuracy_gate(ndcg):
+    """The served model must beat BPR and not trail popularity. Returns failures."""
+    failures = []
+    for split, scores in ndcg.items():
+        bpr = paired_bootstrap(scores['EASE'] - scores['BPR'])
+        pop = paired_bootstrap(scores['EASE'] - scores['Popularity'])
+        print(f"  {split}: vs BPR {bpr['diff']:+.4f} [{bpr['lo']:+.4f}, {bpr['hi']:+.4f}]"
+              f"   vs popularity {pop['diff']:+.4f} [{pop['lo']:+.4f}, {pop['hi']:+.4f}]")
+        if bpr['lo'] <= 0:
+            failures.append(f'{split}: not significantly above BPR')
+        if pop['hi'] < 0:
+            failures.append(f'{split}: significantly below popularity')
+    return failures
+
+
+def bpr_parity(fold, cfg):
+    """The PyTorch port against the NumPy reference: same settings, several seeds."""
+    cfg = {**cfg, 'optimizer': 'sgd', 'learning_rate': 0.05}
+    port = [fit_bpr(fold.csr, cfg, s) for s in BPR_SEEDS]
+    ref = Parallel(n_jobs=3)(delayed(BayesianPersonalizedRanking(
+        factors=cfg['factors'], learning_rate=cfg['learning_rate'],
+        regularization=cfg['regularization'], random_state=s).fit)(fold.csr) for s in BPR_SEEDS)
+    a, b = ([float(fold.ndcg(m).mean()) for m in ms] for ms in (ref, port))
+    test = paired_bootstrap(np.mean([fold.ndcg(m) for m in port], axis=0)
+                            - np.mean([fold.ndcg(m) for m in ref], axis=0))
+    print(f"  numpy {np.round(a, 4)}  torch {np.round(b, 4)}  difference {test['diff']:+.4f} "
+          f"[{test['lo']:+.4f}, {test['hi']:+.4f}]")
+    return {'numpy': float(np.mean(a)), 'torch': float(np.mean(b)), 'numpy_seeds': a, 'torch_seeds': b,
+            'difference': test, 'agree': bool(test['lo'] <= 0 <= test['hi'])}
+
+
 def main():
-    ap = argparse.ArgumentParser()
-    ap.add_argument('--seeds', type=int, default=3, help='number of seeds for stochastic models')
-    ap.add_argument('--eval-users', type=int, default=1500)
-    ap.add_argument('--calib-users', type=int, default=300)
-    ap.add_argument('--explain-users', type=int, default=25)
-    ap.add_argument('--quick', action='store_true', help='skip calibration, XAI and bias')
-    ap.add_argument('--skip-xai', action='store_true')
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument('--parity', action='store_true', help='compare the NumPy and PyTorch BPR (slow)')
+    ap.add_argument('--jobs', type=int, default=3, help='BPR models to train at once')
     args = ap.parse_args()
 
     os.makedirs('static', exist_ok=True)
-    seeds = SEEDS[:max(1, args.seeds)]
-    results = {}
+    with open(TUNED_PATH, encoding='utf-8') as f:
+        tuned = json.load(f)
+    data = load_dataset()
+    print(f"{data.n_users} players, {data.n_items} games, {len(data.df)} reviews")
+    random_folds, temporal = test_folds(data)
+    everything = build_csr(data.df, data.n_users, data.n_items)
 
-    # ---------- Random split (the original protocol) ----------
-    print("\n=== Split: random (per-user) ===")
-    bundle = prepare_data(split='random')
-    print(f"  {bundle.n_users} users, {bundle.n_items} items, {len(bundle.df_filtered)} interactions")
-    table, bpr, train_by_user, test_rel, csr, cohort = evaluate_split(
-        bundle, seeds, args.eval_users, args.calib_users, quick=args.quick)
-    print_table("RANDOM SPLIT", table)
-    plot_comparison(table, 'static/model_comparison.png', 'random split')
-    results['random_split'] = {k: {m: list(v) for m, v in row.items()} for k, row in table.items()}
+    print("\n=== Training BPR ===", flush=True)
+    jobs = ([(f.csr, 42) for f in random_folds] + [(temporal.csr, s) for s in BPR_SEEDS] + [(everything, 42)])
+    bprs = Parallel(n_jobs=args.jobs)(delayed(fit_bpr)(csr, tuned['BPR'], s) for csr, s in jobs)
 
-    # Backwards-compatible keys for the existing dashboard.
-    results['NDCG_10'] = table['Hybrid'][f'NDCG@{K}'][0]
-    results['MAP_10'] = table['Hybrid'][f'MAP@{K}'][0]
+    print("\n=== Evaluation ===", flush=True)
+    random_runs = [(f, build_models(f, b, data, tuned)) for f, b in zip(random_folds, bprs[:3])]
+    temporal_runs = [(temporal, build_models(temporal, b, data, tuned)) for b in bprs[3:6]]
+    results, ndcg = {}, {}
+    versus = {}
+    for split, runs, png in (('random_split', random_runs, 'model_comparison'),
+                             ('temporal_split', temporal_runs, 'model_comparison_temporal')):
+        table, ndcg[split] = evaluate_runs(runs)
+        versus[split] = compare(ndcg[split], 'Popularity')
+        print_table(split, table, versus[split])
+        results[split] = {n: r for n, r in table.items() if n not in ABLATIONS}
+        results.setdefault('ablation', {})[split] = {n: table[n] for n in ABLATIONS}
+        plot_comparison(results[split], f'static/{png}.png', split.replace('_', ' '))
+    results['versus_popularity'] = versus
 
-    # ---------- Temporal split ----------
-    print("\n=== Split: temporal (global time-ordered) ===")
-    tbundle = prepare_data(split='temporal')
-    ttable, _, _, _, _, _ = evaluate_split(tbundle, seeds, args.eval_users,
-                                          args.calib_users, quick=args.quick)
-    print_table("TEMPORAL SPLIT", ttable)
-    plot_comparison(ttable, 'static/model_comparison_temporal.png', 'temporal split')
-    results['temporal_split'] = {k: {m: list(v) for m, v in row.items()} for k, row in ttable.items()}
+    has_history = np.diff(temporal.csr.indptr)[temporal.users] > 0
+    results['temporal_by_history'] = {
+        name: {'with_history': float(v[has_history].mean()), 'without_history': float(v[~has_history].mean())}
+        for name, v in ndcg['temporal_split'].items()}
+    results['temporal_by_history']['players'] = {
+        'with_history': int(has_history.sum()), 'without_history': int((~has_history).sum())}
+    results['data'] = {'reviews': data.n_reviews, 'interactions': len(data.df),
+                       'positive': int(data.df['recommend'].sum()), 'players': data.n_users, 'games': data.n_items}
+    results['settings'] = {k: v for k, v in tuned.items() if k != 'boost_sweep'}
+    results['NDCG_10'] = results['random_split']['EASE'][f'NDCG@{K}'][0]
+    results['MAP_10'] = results['random_split']['EASE'][f'MAP@{K}'][0]
 
-    # ---------- Protocol comparison: how optimistic was 99-sampled-negatives? ----------
-    print("\n=== Evaluation protocol comparison ===")
-    full = evaluate_model(bpr, train_by_user, test_rel, bundle.n_items, k=K,
-                          mode='full', users=cohort)
-    sampled = evaluate_model(bpr, train_by_user, test_rel, bundle.n_items, k=K,
-                             mode='sampled', users=cohort)
-    print(f"  full ranking      NDCG@{K} = {full[f'NDCG@{K}']:.4f}")
-    print(f"  99 sampled negs   NDCG@{K} = {sampled[f'NDCG@{K}']:.4f}")
-    results['protocol'] = {'full': full, 'sampled_99': sampled}
+    print("\n=== Accuracy gate ===")
+    failures = accuracy_gate(ndcg)
+    if failures:
+        sys.exit('Accuracy gate failed, nothing published:\n  ' + '\n  '.join(failures))
 
-    # ---------- numpy vs torch parity at full scale ----------
-    print("\n=== BPR implementation parity (numpy reference vs torch port) ===")
-    np_bpr = BayesianPersonalizedRanking(factors=64, learning_rate=0.01,
-                                         regularization=0.01, iterations=50,
-                                         random_state=RANDOM_SEED).fit(csr)
-    np_res = evaluate_model(np_bpr, train_by_user, test_rel, bundle.n_items, k=K,
-                            mode='full', users=cohort)
-    torch_mean, torch_ci = table['BPR'][f'NDCG@{K}']
-    print(f"  numpy NDCG@{K} = {np_res[f'NDCG@{K}']:.4f}")
-    print(f"  torch NDCG@{K} = {torch_mean:.4f} +- {torch_ci:.4f}")
-    agree = abs(np_res[f'NDCG@{K}'] - torch_mean) <= max(torch_ci, 0.02)
-    print(f"  parity: {'PASS' if agree else 'REVIEW'}")
-    results['parity'] = {'numpy': np_res[f'NDCG@{K}'], 'torch': torch_mean,
-                         'torch_ci': torch_ci, 'agree': bool(agree)}
+    # How flattering was scoring against 99 random games? Same model, same players.
+    fold, models = random_runs[0]
+    results['protocol'] = {}
+    for key, mode in (('full', 'full'), ('sampled_99', 'sampled')):
+        metrics, counts = fold.evaluate(models['EASE'], mode=mode)
+        results['protocol'][key] = ({m: float(v.mean()) for m, v in metrics.items()}
+                                    | spread(counts) | {'n_users_evaluated': len(fold.users)})
+        print(f"  protocol {key}: NDCG {results['protocol'][key][f'NDCG@{K}']:.4f}")
 
-    # Persist the torch model: it is the one that is served, explained, and
-    # re-ranked. The numpy version exists to check it, not to ship.
-    save_artifacts(bpr, bundle)
-    print(f"  artifacts saved to {ARTIFACT_PATH}")
-    proj = dump_embedding_projection(bpr.item_factors, bundle.games_in_use)
-    print(f"  embedding projection saved to {proj}")
+    if args.parity:
+        print("\n=== BPR parity ===", flush=True)
+        results['parity'] = bpr_parity(fold, tuned['BPR'])
 
-    hyb = HybridRecommender(bpr, bundle.item_feat_df, bundle.train_df,
-                            bundle.games_in_use, bundle.n_users, bundle.n_items)
+    print("\n=== Calibration sweep (Steck 2018) ===", flush=True)
+    results['calibration_sweep'] = calibration_sweep(fold, models['EASE'], data)
+    plot_calibration(results['calibration_sweep'], 'static/calibration_tradeoff.png')
 
-    if not args.quick:
-        # ---------- Calibration trade-off ----------
-        print("\n=== Calibration sweep (Steck 2018) ===")
-        sweep = calibration_sweep(hyb, bundle, train_by_user, test_rel,
-                                  cohort[:args.calib_users], [0.0, 0.25, 0.5, 0.75, 1.0])
-        plot_calibration(sweep, 'static/calibration_tradeoff.png')
-        results['calibration_sweep'] = sweep
+    # ---------- The model that is served: same settings, all the data ----------
+    print("\n=== Served model and explanations ===", flush=True)
+    reg, boost = tuned['EASE']['reg'], tuned['EASE']['boost']
+    ease = Trimmed(reg).fit(everything)
+    live = Boosted(ease, everything, boost)
+    known = items_by_user(data.df)
+    liked = items_by_user(data.df, positive_only=True)
+    save_model(ease.B, TOPK_WEIGHTS, live.prior, liked, known, data)
+    dump_embedding_projection(bprs[6].item_factors, data.games)
 
-    # ---------- Counterfactual explanations ----------
-    print("\n=== Counterfactual explanations ===")
-    explainer = CounterfactualExplainer(bpr.item_factors, bundle.n_items,
-                                        train_by_user, bundle.games_in_use)
-    sample_users = [u for u in list(test_rel.keys()) if len(train_by_user.get(u, [])) >= 3]
-    sample_users = sample_users[:args.explain_users]
+    names = [g['app_name'] or g['title'] or f'item {i}' for i, g in data.games.iterrows()]
+    users = np.random.RandomState(RANDOM_SEED).choice(data.n_users, EXPLAIN_USERS, replace=False).tolist()
+    ex = explanation_report(Explainer(ease.B, live.prior, names), everything, reg, boost, TOPK_WEIGHTS,
+                            known, users, popularity(everything), K)
+    results['explanations'] = ex
+    print(f"  decided by the player's own games: {ex['decided_by_library']:.1%} of {ex['n_recommendations']}")
+    print(f"  still true after retraining: {ex['mean_faithfulness']:.1%} of {ex['n_checked']}")
+    for how, rates in ex['flip_rates'].items():
+        print(f"  removing 1/2/3 games, {how}: " + ' '.join(f'{v:.1%}' for v in rates.values()))
 
-    examples = []
-    for uid in sample_users[:5]:
-        loo = explainer.leave_one_out(uid)
-        if loo:
-            # Item indices as well as names: the hero renders the catalogue as a
-            # point cloud and needs to locate this explanation's games in it.
-            supporters = [d for d in loo['influences'] if d['rank_delta'] > 0][:3]
-            examples.append({'user_idx': int(uid), 'text': render_explanation(loo),
-                             'target': loo['target_name'],
-                             'target_idx': int(loo['target_item']),
-                             'supporters': [d['name'] for d in loo['influences']],
-                             'supporter_idx': [int(d['item_idx']) for d in supporters]})
-            print(f"  {render_explanation(loo)}")
+    print("\n=== Catalogue attributes and popularity bias ===", flush=True)
+    X = data.item_feat_df.loc[data.df['item_idx'].values].values.astype(np.float32)
+    y = data.df['recommend'].values.astype(np.int32)
+    X_train, X_test, y_train, y_test = train_test_split(X, y, test_size=0.2, random_state=RANDOM_SEED, stratify=y)
+    clf = RandomForestClassifier(n_estimators=100, max_depth=6, random_state=RANDOM_SEED, n_jobs=args.jobs)
+    clf.fit(X_train, y_train)
+    run_xai(X_train, X_test, y_train, y_test, clf, list(data.item_feat_df.columns), RANDOM_SEED)
+    results['bias'] = run_bias_analysis(data.df, data.games, users[:BIAS_USERS], live, known)
 
-    faith = faithfulness_report(explainer, sample_users, k=K, max_set=3)
-    print(f"\n  explanations checked : {faith['n_explanations_checked']}")
-    print(f"  mean faithfulness    : {faith['mean_faithfulness']:.1%} "
-          f"+-{faith['faithfulness_ci']:.1%}")
-    results['explanations'] = {'examples': examples,
-                               'n_checked': faith['n_explanations_checked'],
-                               'mean_faithfulness': faith['mean_faithfulness'],
-                               'faithfulness_ci': faith['faithfulness_ci']}
-
-    # ---------- Catalogue-level attribute analysis (formerly mislabelled as XAI) ----------
-    if not args.quick and not args.skip_xai:
-        print("\n=== Catalogue-level attribute analysis (SHAP/LIME) ===")
-        X = bundle.item_feat_df.loc[bundle.df_filtered['item_idx'].values].values.astype(np.float32)
-        y = bundle.df_filtered['recommend'].values.astype(np.int32)
-        X_train, X_test, y_train, y_test = sk_split(X, y, test_size=0.2,
-                                                    random_state=RANDOM_SEED, stratify=y)
-        clf = RandomForestClassifier(n_estimators=100, max_depth=6,
-                                     random_state=RANDOM_SEED, n_jobs=-1)
-        clf.fit(X_train, y_train)
-        run_xai(X_train, X_test, y_train, y_test, clf, bundle.feature_cols, RANDOM_SEED)
-
-        print("\n=== Bias analysis ===")
-        test_uids = list(test_rel.keys())
-        results['bias'] = run_bias_analysis(bundle.df_filtered, bundle.games_in_use,
-                                            test_uids, hyb)
-
-    with open('results.json', 'w') as f:
-        json.dump(results, f, indent=4, default=float)
-    print("\nDone. results.json written; plots in static/")
+    with open('results.json', 'w', encoding='utf-8', newline='\n') as f:
+        json.dump(results, f, indent=2, ensure_ascii=False, allow_nan=False)
+    print(f"\nDone. results.json, static/ and {ARTIFACT_DIR}/ written.")
 
 
-if __name__ == "__main__":
+if __name__ == '__main__':
     main()

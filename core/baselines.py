@@ -1,105 +1,123 @@
-"""Reference models the project was missing.
+"""Models that need no iterative training, and the interface every model shares.
 
-Without a baseline, NDCG@10 = 0.52 is an uninterpretable number -- it could be
-excellent or it could be worse than recommending the same ten popular games to
-everybody. Each model here exposes the same `score_all(user_idx)` signature as
-BayesianPersonalizedRanking (recommender.py) so they drop into the shared
-evaluation harness unchanged.
+A model scores a batch of users with score_users(users) -> (len(users), n_items).
+That is all the evaluation harness, the re-rankers and the explainer rely on.
 """
 import numpy as np
 from scipy.sparse import csr_matrix
 
 
 def build_csr(train_df, n_users, n_items):
-    """Binary user-item interaction matrix from a training split."""
+    """Binary user-item matrix of the positive reviews in a training split."""
+    pos = train_df[train_df['recommend'] == 1]
     return csr_matrix(
-        (np.ones(len(train_df), dtype=np.float32),
-         (train_df['user_idx'].values, train_df['item_idx'].values)),
+        (np.ones(len(pos), dtype=np.float32),
+         (pos['user_idx'].values, pos['item_idx'].values)),
         shape=(n_users, n_items)
     )
 
 
-class PopularityRecommender:
-    """Recommends the globally most-interacted items, identically for everyone.
+def popularity(csr):
+    """Positive reviews per game, scaled so the most popular game is 1."""
+    counts = np.asarray(csr.sum(axis=0)).ravel().astype(np.float32)
+    return counts / max(counts.max(), 1.0)
 
-    The single most important baseline: any personalized model that cannot beat
-    it is not delivering personalization, whatever its absolute NDCG looks like.
-    """
 
-    def __init__(self):
-        self.scores = None
-
-    def fit(self, csr):
-        self.scores = np.asarray(csr.sum(axis=0)).ravel().astype(np.float32)
-        return self
+class Scorer:
+    def score_users(self, users):
+        raise NotImplementedError
 
     def score_all(self, user_idx):
-        return self.scores.copy()
+        return self.score_users([user_idx])[0]
 
 
-class ItemKNN:
-    """Item-item collaborative filtering by cosine similarity over co-occurrence.
+class PopularityRecommender(Scorer):
+    """Recommends the globally most-reviewed games, identically for everyone.
 
-    Distinct from HybridRecommender.sim_matrix (recommender.py), which is cosine
-    over the 22 content features. This one uses the interaction matrix, so it is a
-    collaborative model rather than a content one -- both belong in the comparison.
+    The single most important baseline: a personalised model that cannot beat it
+    is not delivering personalisation, whatever its absolute NDCG looks like.
     """
 
-    def __init__(self, topk=200):
+    def fit(self, csr):
+        self.scores = popularity(csr)
+        return self
+
+    def score_users(self, users):
+        return np.tile(self.scores, (len(users), 1))
+
+
+class ItemModel(Scorer):
+    """Scores a player as the sum of item weights over the games they like."""
+
+    csr = None
+    B = None
+
+    def score_users(self, users):
+        return np.asarray(self.csr[users] @ self.B)
+
+
+class ItemKNN(ItemModel):
+    """Item-item collaborative filtering by shrunk cosine over co-occurrence.
+
+    Shrinkage discounts similarities that rest on only a few shared players,
+    which is most of them at this density.
+    """
+
+    def __init__(self, topk=200, shrink=0.0):
         self.topk = topk
-        self.sim = None
-        self.csr = None
+        self.shrink = shrink
 
     def fit(self, csr):
         self.csr = csr.tocsr()
-        X = self.csr.toarray().astype(np.float32)
-        norms = np.linalg.norm(X, axis=0)
-        norms[norms == 0] = 1e-9
-        Xn = X / norms
-        sim = Xn.T @ Xn
+        G = (self.csr.T @ self.csr).toarray().astype(np.float32)
+        norms = np.sqrt(np.diag(G))
+        sim = G / (np.outer(norms, norms) + self.shrink + 1e-9)
         np.fill_diagonal(sim, 0.0)
-
-        if self.topk and self.topk < sim.shape[1]:
-            # Keep only the topk neighbours per item; the tail is mostly noise and
-            # dropping it is standard practice for item-kNN.
-            cut = np.partition(sim, -self.topk, axis=1)[:, -self.topk][:, None]
-            sim[sim < cut] = 0.0
-
-        self.sim = sim
+        self.B = keep_strongest(sim, self.topk) if self.topk else sim
         return self
 
-    def score_all(self, user_idx):
-        return self.csr[user_idx].toarray().ravel() @ self.sim
 
-
-class EASE:
+class EASE(ItemModel):
     """Embarrassingly Shallow Autoencoder (Steck, WWW 2019).
 
-    Closed-form item-item linear model -- no iterative training, no learning rate,
-    no epochs. Solves for B in one matrix inverse and routinely outperforms far
-    more complex models on sparse implicit-feedback data, which is exactly what
-    this dataset is (0.17% density).
+    Closed-form item-item linear model: one matrix inverse, one hyperparameter.
     """
 
     def __init__(self, reg=250.0):
         self.reg = reg
-        self.B = None
-        self.csr = None
 
     def fit(self, csr):
         self.csr = csr.tocsr()
-        X = self.csr.toarray().astype(np.float64)
-
-        G = X.T @ X
+        G = (self.csr.T @ self.csr).toarray().astype(np.float64)
         idx = np.diag_indices(G.shape[0])
         G[idx] += self.reg
         P = np.linalg.inv(G)
-
         B = -P / np.diag(P)[None, :]
         B[idx] = 0.0
-
         self.B = B.astype(np.float32)
         return self
 
-    def score_all(self, user_idx):
-        return self.csr[user_idx].toarray().ravel() @ self.B
+
+def keep_strongest(B, k):
+    """Zero all but the k largest-magnitude weights feeding each target game."""
+    if k >= B.shape[0]:
+        return B
+    size = np.abs(B)
+    cut = np.partition(size, -k, axis=0)[-k]
+    return np.where(size >= cut, B, 0.0).astype(B.dtype)
+
+
+class Boosted(Scorer):
+    """Any scorer plus a small popularity term.
+
+    On data this sparse a player's few games often say little, and popularity is
+    the best remaining evidence. It is also what a player with no history gets.
+    """
+
+    def __init__(self, base, csr, weight):
+        self.base = base
+        self.weight = weight
+        self.prior = weight * popularity(csr)
+
+    def score_users(self, users):
+        return self.base.score_users(users) + self.prior

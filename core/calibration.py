@@ -10,6 +10,8 @@ accuracy against miscalibration as lambda sweeps from 0 to 1.
 """
 import numpy as np
 
+from core.baselines import Scorer
+
 
 def build_genre_map(games_in_use):
     """{item_idx: [genres]} lookup.
@@ -132,27 +134,31 @@ def calibrated_rerank(scores, user_history, games_in_use, n=10, lam=0.5,
     return selected
 
 
-class CalibratedRecommender:
+class CalibratedRecommender(Scorer):
     """Wraps any scorer so calibrated lists flow through the standard harness.
 
-    Exposes score_all() by returning a score vector whose ordering reproduces the
-    calibrated ranking, so accuracy and calibration are measured on the same
+    Scores are positions, so ranking by them reproduces the calibrated list, so accuracy and calibration are measured on the same
     footing as every other model rather than in a separate ad-hoc script.
     """
 
-    def __init__(self, base, games_in_use, train_by_user, n_items, lam=0.5, n=10):
+    def __init__(self, base, games_in_use, train_by_user, n_items, lam=0.5, n=10,
+                 known=None):
         self.base = base
         self.games_in_use = build_genre_map(games_in_use)
         self.train_by_user = train_by_user
         self.n_items = n_items
         self.lam = lam
         self.n = n
+        self.known = known or train_by_user
 
-    def score_all(self, user_idx):
-        raw = np.asarray(self.base.score_all(user_idx), dtype=np.float64)
+    def score_users(self, users):
+        return np.stack([self._score(u, raw) for u, raw in zip(users, self.base.score_users(users))])
+
+    def _score(self, user_idx, raw):
         history = self.train_by_user.get(user_idx, [])
+        known = self.known.get(user_idx, history)
         order = calibrated_rerank(raw, history, self.games_in_use,
-                                  n=self.n, lam=self.lam, exclude=set(history))
+                                  n=self.n, lam=self.lam, exclude=set(known))
         out = np.full(self.n_items, -np.inf)
         for rank, item in enumerate(order):
             out[item] = float(len(order) - rank)

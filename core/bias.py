@@ -6,7 +6,38 @@ from core import plotstyle
 plotstyle.apply()
 from collections import Counter
 
-def run_bias_analysis(df_filtered, games_in_use, test_uids, hybrid_recommender, output_dir='static'):
+from core.recommender import norm_rows
+
+
+def masked_scores(model, user, known):
+    """One player's scores on a 0..1 scale, with games they know hidden."""
+    s = norm_rows(np.array(model.score_users([user]), dtype=np.float64))[0]
+    s[list(known.get(user, ()))] = -np.inf
+    return s
+
+
+def top(scores, n=10):
+    return np.argsort(-scores, kind='stable')[:n].tolist()
+
+
+def less_popular(scores, inv_pop, beta, n=10):
+    """Trade relevance for obscurity: beta=1 is the model alone."""
+    return top(beta * scores + (1 - beta) * inv_pop, n)
+
+
+def genre_capped(scores, genres, n=10, max_per_genre=3):
+    """Walk down the ranking, skipping a game once any of its genres is full."""
+    selected, counts = [], Counter()
+    for idx in top(scores, n * 5):
+        if len(selected) == n:
+            break
+        if all(counts[g] < max_per_genre for g in genres[idx]):
+            selected.append(idx)
+            counts.update(genres[idx])
+    return selected
+
+
+def run_bias_analysis(df_filtered, games_in_use, users, model, known, output_dir='static'):
     if not os.path.exists(output_dir):
         os.makedirs(output_dir)
 
@@ -56,15 +87,17 @@ def run_bias_analysis(df_filtered, games_in_use, test_uids, hybrid_recommender, 
     total_games = sum(genre_games[g] for g in target_genres)
     cat_share = {g: 100 * genre_games.get(g, 0) / total_games for g in target_genres}
 
+    genres = games_in_use['genres'].tolist()
+    scores = [masked_scores(model, u, known) for u in users]
+
     rec_genre_counts = Counter()
     total_rec = 0
-    for uid in test_uids[:100]:
-        for idx in hybrid_recommender.hybrid_recommend(uid, n=10, alpha=0.7):
-            if idx in games_in_use.index:
-                for g in games_in_use.loc[idx, 'genres']:
-                    if g in target_genres:
-                        rec_genre_counts[g] += 1
-                        total_rec += 1
+    for s in scores:
+        for idx in top(s):
+            for g in genres[idx]:
+                if g in target_genres:
+                    rec_genre_counts[g] += 1
+                    total_rec += 1
     rec_share = {g: 100 * rec_genre_counts.get(g, 0) / max(total_rec, 1) for g in target_genres}
 
     compare_df = pd.DataFrame({
@@ -87,15 +120,10 @@ def run_bias_analysis(df_filtered, games_in_use, test_uids, hybrid_recommender, 
     plt.savefig(f'{output_dir}/genre_share_bias.png')
     plt.close()
 
-    item_pop = df_filtered.groupby('item_idx').size().to_dict()
-    max_pop = max(item_pop.values()) if item_pop else 1
-
-    sample_100 = test_uids[:100]
-    betas = [1.0, 0.8, 0.6, 0.4]
-    result = []
-    for b in betas:
-        pops = [np.mean([item_pop.get(i, 0) for i in hybrid_recommender.fair_recommend(uid, item_pop, max_pop, beta=b)]) for uid in sample_100]
-        result.append({'beta': b, 'avg_popularity': np.mean(pops)})
+    pop = np.bincount(df_filtered['item_idx'], minlength=len(genres))
+    inv_pop = 1.0 - pop / pop.max()
+    result = [{'beta': b, 'avg_popularity': float(np.mean([pop[less_popular(s, inv_pop, b)].mean() for s in scores]))}
+              for b in (1.0, 0.8, 0.6, 0.4)]
     res_df = pd.DataFrame(result)
     
     fig, ax = plt.subplots(figsize=(8, 5))
@@ -109,18 +137,13 @@ def run_bias_analysis(df_filtered, games_in_use, test_uids, hybrid_recommender, 
     plt.close()
 
     def genre_entropy(rec_list):
-        gc = Counter()
-        for idx in rec_list:
-            if idx in games_in_use.index:
-                gc.update(games_in_use.loc[idx, 'genres'])
+        gc = Counter(g for idx in rec_list for g in genres[idx])
         total = sum(gc.values())
-        if total == 0:
-            return 0.0
-        return -sum((c / total) * np.log2(c / total + 1e-9) for c in gc.values())
+        return -sum((c / total) * np.log2(c / total) for c in gc.values()) if total else 0.0
 
-    std_ent = [genre_entropy(hybrid_recommender.hybrid_recommend(uid)) for uid in sample_100]
-    div_ent = [genre_entropy(hybrid_recommender.diverse_recommend(uid)) for uid in sample_100]
-    
+    std_ent = [genre_entropy(top(s)) for s in scores]
+    div_ent = [genre_entropy(genre_capped(s, genres)) for s in scores]
+
     fig, ax = plt.subplots(figsize=(9, 5))
     ax.hist(std_ent, bins=15, alpha=0.65, label='Standard', color=plotstyle.BLUE, edgecolor=plotstyle.BG)
     ax.hist(div_ent, bins=15, alpha=0.65, label='Diversified', color=plotstyle.AMBER, edgecolor=plotstyle.BG)
