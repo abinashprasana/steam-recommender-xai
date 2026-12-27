@@ -2,11 +2,12 @@ import os
 import ast
 import html
 import gzip
+import hashlib
 import urllib.request
+import numpy as np
 import pandas as pd
 from typing import NamedTuple
 from datetime import datetime
-from sklearn.preprocessing import LabelEncoder
 
 RANDOM_SEED = 42
 
@@ -18,18 +19,39 @@ RANDOM_SEED = 42
 # instead of the end, which would corrupt any temporal split.
 SCRAPE_YEAR = 2016
 
+REVIEWS_FILE = 'australian_user_reviews.json.gz'
+GAMES_FILE = 'steam_games.json.gz'
+
+SOURCES = {
+    REVIEWS_FILE: ('https://mcauleylab.ucsd.edu/public_datasets/data/steam/australian_user_reviews.json.gz',
+                   'a934bf74d8579bb25bc7bf24e652a87e2ccc91064e429a4cb4af5809178687a8'),
+    GAMES_FILE: ('https://cseweb.ucsd.edu/~wckang/steam_games.json.gz',
+                 '717f4653a26585fec8f463f59311a654127c2ed66b07b9f78b4c0ce64961c740'),
+}
+
+
+def _sha256(path):
+    with open(path, 'rb') as f:
+        return hashlib.file_digest(f, 'sha256').hexdigest()
+
+
 def download_data():
-    files = {
-        "australian_user_reviews.json.gz": "https://mcauleylab.ucsd.edu/public_datasets/data/steam/australian_user_reviews.json.gz",
-        "steam_games.json.gz": "https://cseweb.ucsd.edu/~wckang/steam_games.json.gz",
-    }
-    for fname, url in files.items():
-        if not os.path.exists(fname):
-            print(f"Downloading {fname} ...")
-            urllib.request.urlretrieve(url, fname)
-            print("  done.")
-        else:
-            print(f"  {fname} already present.")
+    """Fetch any missing source file.
+
+    Downloads land under a temporary name and are renamed only once the checksum
+    matches, so an interrupted transfer is never mistaken for the dataset.
+    """
+    for fname, (url, digest) in SOURCES.items():
+        if os.path.exists(fname):
+            continue
+        print(f"Downloading {fname} ...")
+        part = fname + '.part'
+        urllib.request.urlretrieve(url, part)
+        if _sha256(part) != digest:
+            os.remove(part)
+            raise RuntimeError(f"{fname}: checksum mismatch, the download is incomplete or the source changed")
+        os.replace(part, fname)
+
 
 def parse_posted(posted):
     """Parse Steam's 'Posted <Month> <Day>[, <Year>].' into (datetime, was_imputed).
@@ -106,19 +128,39 @@ def load_games(path):
             })
     return pd.DataFrame(rows)
 
-def make_split(df, train_r=0.8, val_r=0.1):
-    tr, va, te = [], [], []
-    for _, grp in df.groupby('user_idx'):
-        g = grp.sample(frac=1, random_state=RANDOM_SEED)
-        n = len(g)
-        t1 = int(n * train_r)
-        t2 = int(n * (train_r + val_r))
-        tr.append(g.iloc[:t1])
-        va.append(g.iloc[t1:t2])
-        te.append(g.iloc[t2:])
-    return (pd.concat(tr).reset_index(drop=True),
-            pd.concat(va).reset_index(drop=True),
-            pd.concat(te).reset_index(drop=True))
+def clean_interactions(df, min_positive=3):
+    """One row per player and game, for players with enough positive reviews.
+
+    Players can review the same game more than once. Splitting those rows
+    separately put the same pair in train and test, where masking made it
+    impossible to recommend, so only the latest verdict is kept.
+    """
+    df = (df.sort_values('posted_date', kind='mergesort', na_position='first')
+            .drop_duplicates(['user_id', 'item_id'], keep='last'))
+    positives = df[df['recommend'] == 1].groupby('user_id').size()
+    keep = positives[positives >= min_positive].index
+    return df[df['user_id'].isin(keep)].copy()
+
+
+def make_split(df, seed=RANDOM_SEED, holdout=0.1):
+    """Random per-player split of the positive reviews.
+
+    Every player gives at least one game to validation and one to test. Negative
+    reviews are never targets: they stay in train, where they only mark a game as
+    already known.
+    """
+    rng = np.random.RandomState(seed)
+    pos = df[df['recommend'] == 1]
+    pos = pos.assign(_r=rng.rand(len(pos))).sort_values(['user_idx', '_r'])
+    rank = pos.groupby('user_idx').cumcount()
+    size = pos.groupby('user_idx')['item_idx'].transform('size')
+    k = np.maximum(1, np.round(size * holdout)).astype(int)
+    pos = pos.drop(columns='_r')
+    test = pos[rank < k]
+    val = pos[(rank >= k) & (rank < 2 * k)]
+    train = pd.concat([pos[rank >= 2 * k], df[df['recommend'] != 1]])
+    return tuple(d.reset_index(drop=True) for d in (train, val, test))
+
 
 def make_temporal_split(df, train_r=0.8, val_r=0.1):
     """Global time-ordered split: the last interactions by posting date become test.
@@ -133,6 +175,14 @@ def make_temporal_split(df, train_r=0.8, val_r=0.1):
     return (dated.iloc[:t1].reset_index(drop=True),
             dated.iloc[t1:t2].reset_index(drop=True),
             dated.iloc[t2:].reset_index(drop=True))
+
+
+def items_by_user(df, positive_only=False):
+    """{user_idx: [item_idx, ...]}"""
+    if positive_only:
+        df = df[df['recommend'] == 1]
+    return df.groupby('user_idx')['item_idx'].apply(list).to_dict()
+
 
 TOP_GENRES = ['Indie', 'Action', 'Casual', 'Adventure', 'Strategy',
               'Simulation', 'RPG', 'Free to Play', 'Sports', 'Racing']
@@ -154,64 +204,49 @@ def build_features(games_sub):
         rows.append(g_vec + t_vec + [price, int(row['early_access'])])
     return pd.DataFrame(rows, index=games_sub.index, columns=FEATURE_COLS)
 
-class DataBundle(NamedTuple):
-    """Everything downstream stages need, named rather than positional.
+SENTIMENT_SCORE = {
+    'Overwhelmingly Positive': 5, 'Very Positive': 4,
+    'Mostly Positive': 3, 'Positive': 3,
+    'Mixed': 2, 'Mostly Negative': 1,
+    'Negative': 1, 'Very Negative': 0, 'Overwhelmingly Negative': 0,
+}
 
-    The label encoders are carried because live inference has to map a real
-    user_id/item_id back to the contiguous indices the models are trained on.
+
+class Dataset(NamedTuple):
+    """Cleaned interactions with contiguous indices, before any split.
+
+    user_ids and item_ids map an index back to the Steam id.
     """
-    df_filtered: pd.DataFrame
-    train_df: pd.DataFrame
-    val_df: pd.DataFrame
-    test_df: pd.DataFrame
-    games_in_use: pd.DataFrame
+    df: pd.DataFrame
+    games: pd.DataFrame
     item_feat_df: pd.DataFrame
-    n_users: int
-    n_items: int
-    feature_cols: list
-    user_enc: LabelEncoder
-    item_enc: LabelEncoder
+    user_ids: np.ndarray
+    item_ids: np.ndarray
+    n_reviews: int
 
-def prepare_data(split='random'):
+    @property
+    def n_users(self):
+        return len(self.user_ids)
+
+    @property
+    def n_items(self):
+        return len(self.item_ids)
+
+
+def load_dataset():
     download_data()
-    reviews_df = load_reviews("australian_user_reviews.json.gz")
-    games_df = load_games("steam_games.json.gz")
-    df = reviews_df.merge(games_df, on='item_id', how='inner')
+    reviews = load_reviews(REVIEWS_FILE)
+    games = load_games(GAMES_FILE).drop_duplicates('item_id')
+    df = clean_interactions(reviews[reviews['item_id'].isin(games['item_id'])])
 
-    user_counts = df.groupby('user_id').size()
-    active = user_counts[user_counts >= 3].index
-    df_filtered = df[df['user_id'].isin(active)].copy()
+    df['user_idx'], user_ids = pd.factorize(df['user_id'], sort=True)
+    df['item_idx'], item_ids = pd.factorize(df['item_id'], sort=True)
 
-    user_enc = LabelEncoder()
-    item_enc = LabelEncoder()
-    df_filtered['user_idx'] = user_enc.fit_transform(df_filtered['user_id'])
-    df_filtered['item_idx'] = item_enc.fit_transform(df_filtered['item_id'])
+    games = games.set_index('item_id').loc[item_ids].reset_index()
+    games.index.name = 'item_idx'
+    games['sentiment_score'] = games['sentiment'].map(SENTIMENT_SCORE).fillna(2)
+    genres = df[['item_idx']].join(games['genres'], on='item_idx')['genres']
+    df = df.assign(genres=genres)
 
-    if split == 'temporal':
-        train_df, val_df, test_df = make_temporal_split(df_filtered)
-    else:
-        train_df, val_df, test_df = make_split(df_filtered)
-
-    item_ids_in_use = df_filtered[['item_idx', 'item_id']].drop_duplicates()
-    games_in_use = (games_df[games_df['item_id'].isin(item_ids_in_use['item_id'])]
-                    .merge(item_ids_in_use, on='item_id')
-                    .set_index('item_idx')
-                    .sort_index()
-                    .copy())
-
-    SENTIMENT_MAP = {
-        'Overwhelmingly Positive': 5, 'Very Positive': 4,
-        'Mostly Positive': 3, 'Positive': 3,
-        'Mixed': 2, 'Mostly Negative': 1,
-        'Negative': 1, 'Very Negative': 0, 'Overwhelmingly Negative': 0,
-    }
-    games_in_use['sentiment_score'] = games_in_use['sentiment'].map(SENTIMENT_MAP).fillna(2)
-
-    item_feat_df = build_features(games_in_use)
-
-    n_users = df_filtered['user_idx'].nunique()
-    n_items = df_filtered['item_idx'].nunique()
-
-    return DataBundle(df_filtered, train_df, val_df, test_df, games_in_use,
-                      item_feat_df, n_users, n_items, FEATURE_COLS,
-                      user_enc, item_enc)
+    return Dataset(df.reset_index(drop=True), games, build_features(games),
+                   np.asarray(user_ids, dtype=str), np.asarray(item_ids, dtype=str), len(reviews))
