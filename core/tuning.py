@@ -29,7 +29,7 @@ ALPHAS = [0.5, 0.7, 0.8, 0.9, 0.95]
 BPR_BOOSTS = [0.0, 0.3, 1.0, 3.0, 10.0, 30.0, 100.0]
 BPR_GRID = [dict(optimizer=o, learning_rate=lr, regularization=reg, factors=64)
             for o, rates, regs in (('sgd', (0.02, 0.05, 0.1), (0.003, 0.01, 0.03, 0.1, 0.2)),
-                                   ('adam', (0.0005, 0.001, 0.002, 0.005, 0.01), (0.003, 0.01, 0.03, 0.1, 0.2, 0.4)))
+                                   ('adam', (0.0005, 0.001, 0.002, 0.005, 0.01), (0.003, 0.01, 0.03, 0.1, 0.2, 0.4, 0.8)))
             for lr in rates for reg in regs]
 
 
@@ -132,7 +132,8 @@ def tune(data, jobs=3):
     pool = Parallel(n_jobs=jobs)
     scored = list(zip(BPR_GRID, pool(delayed(_bpr_scores)(pair, c) for c in BPR_GRID)))
     best_of = lambda: max(scored, key=lambda t: relative(t[1], pair_pop))
-    more = [{**best_of()[0], 'factors': d} for d in (16, 32, 128)]
+    leaders = sorted(scored, key=lambda t: -relative(t[1], pair_pop))[:3]
+    more = [{**cfg, 'factors': d} for cfg, _ in leaders for d in (16, 32, 128)]
     scored += zip(more, pool(delayed(_bpr_scores)(pair, c) for c in more))
     for cfg, s in sorted(scored, key=lambda t: -relative(t[1], pair_pop))[:6]:
         print('  BPR', cfg, np.round(s, 4))

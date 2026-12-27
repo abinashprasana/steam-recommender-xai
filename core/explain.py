@@ -140,11 +140,13 @@ def flip_rates(explainer, liked_by_user, known_by_user, users, popularity, n=10,
         base = explainer.B[liked].sum(axis=0) + explainer.prior
         base[list(known_by_user[u])] = -np.inf
         for t in top_k(base[None], n)[0]:
-            orders = {'explanation': np.argsort(-explainer.B[liked, t], kind='stable'),
+            w = explainer.B[liked, t]
+            strongest = np.argsort(-w, kind='stable')
+            orders = {'explanation': strongest[w[strongest] > 0],     # never a game that counts against it
                       'random': rng.permutation(len(liked)),
                       'popular': np.argsort(-popularity[liked], kind='stable')}
             for how, order in orders.items():
-                for m in range(1, min(MAX_SET, len(liked)) + 1):
+                for m in out[how]:
                     s = base - explainer.B[liked[order[:m]]].sum(axis=0)
                     out[how][m].append(bool((s > s[t]).sum() >= n))
     return {how: {str(m): float(np.mean(v)) for m, v in by.items()} for how, by in out.items()}

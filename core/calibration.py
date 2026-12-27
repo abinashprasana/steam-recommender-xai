@@ -90,8 +90,21 @@ def kl_miscalibration(p, q, alpha=0.01):
     return float(total)
 
 
+def genre_matrix(games_in_use):
+    """(games, genres) array of p(g|i). Accepts an already-built matrix."""
+    if isinstance(games_in_use, np.ndarray):
+        return games_in_use
+    gmap = build_genre_map(games_in_use)
+    genres = {g: c for c, g in enumerate(sorted({g for gs in gmap.values() for g in gs}))}
+    M = np.zeros((max(gmap) + 1, len(genres)))
+    for idx, gs in gmap.items():
+        for g in gs:
+            M[idx, genres[g]] = 1.0 / len(gs)
+    return M
+
+
 def calibrated_rerank(scores, user_history, games_in_use, n=10, lam=0.5,
-                      candidate_pool=200, exclude=None):
+                      candidate_pool=200, exclude=None, alpha=0.01):
     """Greedily build a list maximising (1-lam)*relevance - lam*miscalibration.
 
     Steck's argument for post-hoc re-ranking: models trained pointwise or pairwise
@@ -102,35 +115,32 @@ def calibrated_rerank(scores, user_history, games_in_use, n=10, lam=0.5,
     if exclude:
         scores[list(exclude)] = -np.inf
 
-    gmap = build_genre_map(games_in_use)
-    p_user = user_genre_distribution(user_history, gmap)
-    if not p_user:
-        top = np.argsort(-scores)[:n]
-        return list(top)
-
-    pool_size = min(candidate_pool, int(np.isfinite(scores).sum()))
-    candidates = list(np.argsort(-scores)[:pool_size])
+    M = genre_matrix(games_in_use)
+    p = M[list(user_history)].sum(axis=0)
+    ranked = np.argsort(-scores, kind='stable')
+    if p.sum() <= 0:
+        return ranked[:n].tolist()
+    p = p / p.sum()
+    has = p > 0
+    p = p[has]
 
     finite = scores[np.isfinite(scores)]
-    lo, hi = (finite.min(), finite.max()) if finite.size else (0.0, 1.0)
-    span = (hi - lo) or 1.0
-    rel = {c: (scores[c] - lo) / span for c in candidates}
+    pool = ranked[:min(candidate_pool, len(finite))]
+    rel = (scores[pool] - finite.min()) / ((finite.max() - finite.min()) or 1.0)
+    item, mass = M[pool][:, has], M[pool].sum(axis=1)
 
     selected = []
-    for _ in range(min(n, len(candidates))):
-        best, best_obj = None, -np.inf
-        for c in candidates:
-            if c in selected:
-                continue
-            trial = selected + [c]
-            q = list_genre_distribution(trial, gmap)
-            obj = (1 - lam) * sum(rel[i] for i in trial) - lam * kl_miscalibration(p_user, q)
-            if obj > best_obj:
-                best, best_obj = c, obj
-        if best is None:
-            break
-        selected.append(best)
-
+    free = np.ones(len(pool), dtype=bool)
+    so_far, so_far_mass, so_far_rel = np.zeros(len(p)), 0.0, 0.0
+    for _ in range(min(n, len(pool))):
+        total = so_far_mass + mass
+        q = (so_far + item) / np.where(total > 0, total, 1.0)[:, None]
+        kl = (p * np.log2(p / ((1 - alpha) * q + alpha * p))).sum(axis=1)
+        gain = (1 - lam) * (so_far_rel + rel) - lam * kl
+        c = int(np.argmax(np.where(free, gain, -np.inf)))
+        selected.append(int(pool[c]))
+        free[c] = False
+        so_far, so_far_mass, so_far_rel = so_far + item[c], so_far_mass + mass[c], so_far_rel + rel[c]
     return selected
 
 
@@ -144,7 +154,7 @@ class CalibratedRecommender(Scorer):
     def __init__(self, base, games_in_use, train_by_user, n_items, lam=0.5, n=10,
                  known=None):
         self.base = base
-        self.games_in_use = build_genre_map(games_in_use)
+        self.genres = genre_matrix(games_in_use)
         self.train_by_user = train_by_user
         self.n_items = n_items
         self.lam = lam
@@ -157,7 +167,7 @@ class CalibratedRecommender(Scorer):
     def _score(self, user_idx, raw):
         history = self.train_by_user.get(user_idx, [])
         known = self.known.get(user_idx, history)
-        order = calibrated_rerank(raw, history, self.games_in_use,
+        order = calibrated_rerank(raw, history, self.genres,
                                   n=self.n, lam=self.lam, exclude=set(known))
         out = np.full(self.n_items, -np.inf)
         for rank, item in enumerate(order):

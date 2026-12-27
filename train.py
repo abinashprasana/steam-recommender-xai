@@ -26,7 +26,7 @@ from core.baselines import (EASE, Boosted, ItemKNN, PopularityRecommender, build
                             keep_strongest, popularity)
 from core.bias import run_bias_analysis
 from core.calibration import (CalibratedRecommender, build_genre_map, calibrated_rerank,
-                              kl_miscalibration, list_genre_distribution, user_genre_distribution)
+                              genre_matrix, kl_miscalibration, list_genre_distribution, user_genre_distribution)
 from core.data import RANDOM_SEED, items_by_user, load_dataset, make_split, make_temporal_split
 from core.evaluation import evaluate_users, holm, mean_ci, paired_bootstrap, spread
 from core.explain import Explainer, explanation_report
@@ -75,7 +75,7 @@ def build_models(fold, bpr, data, tuned):
         'BPR': bpr,
         'Hybrid': HybridRecommender(bpr, content, tuned['Hybrid']['alpha']),
         'Content': content,
-        'Calibrated': CalibratedRecommender(live, build_genre_map(data.games), liked, data.n_items,
+        'Calibrated': CalibratedRecommender(live, data.games, liked, data.n_items,
                                             lam=0.5, n=K, known=fold.known),
         'EASE without boost': ease,
         'BPR with boost': Boosted(bpr, fold.csr, tuned['BPR_boost']),
@@ -104,7 +104,7 @@ def evaluate_runs(runs):
         table[name] = {m: list(mean_ci(v)) for m, v in metrics.items()}
         for m in ('Coverage', 'Gini'):
             table[name][m] = [float(np.mean([e[m] for e in extra[name]])), 0.0]
-        table[name]['n_users_evaluated'] = [float(len(v)), 0.0]
+        table[name]['n_users_evaluated'] = [float(len(metrics[f'NDCG@{K}'])), 0.0]
     return table, {name: m[f'NDCG@{K}'] for name, m in averaged.items()}
 
 
@@ -148,16 +148,16 @@ def plot_comparison(table, path, title):
 def calibration_sweep(fold, live, data):
     """Accuracy against miscalibration as lambda sweeps. The curve is the result."""
     users = np.random.RandomState(RANDOM_SEED).choice(fold.users, CALIBRATION_USERS, replace=False).tolist()
-    gmap = build_genre_map(data.games)
+    gmap, matrix = build_genre_map(data.games), genre_matrix(data.games)
     liked = {u: fold.csr[u].indices.tolist() for u in users}
     raw = dict(zip(users, live.score_users(users)))
     out = []
     for lam in LAMBDAS:
-        model = CalibratedRecommender(live, gmap, liked, data.n_items, lam=lam, n=K, known=fold.known)
+        model = CalibratedRecommender(live, matrix, liked, data.n_items, lam=lam, n=K, known=fold.known)
         metrics, counts = evaluate_users(model, users, fold.relevant, fold.known, data.n_items)
         miss = [kl_miscalibration(
             user_genre_distribution(liked[u], gmap),
-            list_genre_distribution(calibrated_rerank(raw[u], liked[u], gmap, n=K, lam=lam,
+            list_genre_distribution(calibrated_rerank(raw[u], liked[u], matrix, n=K, lam=lam,
                                                       exclude=set(fold.known[u])), gmap))
                 for u in users]
         out.append({'lambda': lam, f'NDCG@{K}': float(metrics[f'NDCG@{K}'].mean()),

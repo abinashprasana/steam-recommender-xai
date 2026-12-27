@@ -242,7 +242,7 @@ def load_dataset():
     df['user_idx'], user_ids = pd.factorize(df['user_id'], sort=True)
     df['item_idx'], item_ids = pd.factorize(df['item_id'], sort=True)
 
-    games = games.set_index('item_id').loc[item_ids].reset_index()
+    games = games.set_index('item_id').loc[item_ids].rename_axis('item_id').reset_index()
     games.index.name = 'item_idx'
     games['sentiment_score'] = games['sentiment'].map(SENTIMENT_SCORE).fillna(2)
     genres = df[['item_idx']].join(games['genres'], on='item_idx')['genres']

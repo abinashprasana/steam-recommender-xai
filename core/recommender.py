@@ -26,7 +26,7 @@ class BayesianPersonalizedRanking(Scorer):
                     for u in range(n_users)]
         active = [u for u in range(n_users) if user_pos[u]]
 
-        for _ in tqdm(range(self.iterations), desc="BPR"):
+        for _ in tqdm(range(self.iterations), desc="BPR", disable=None):
             sampled = rng.choice(active, size=len(active) * 10)
             for u in sampled:
                 pos = user_pos[u]
