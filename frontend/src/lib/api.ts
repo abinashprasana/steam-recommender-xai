@@ -54,11 +54,13 @@ export interface ColdStartResponse {
  */
 const API_BASE = (import.meta.env.VITE_API_BASE ?? '').replace(/\/$/, '');
 
-async function get<T>(path: string): Promise<T> {
-  const res = await fetch(API_BASE + path);
+/** GET, or POST when a body is given. */
+export async function get<T>(path: string, body?: unknown): Promise<T> {
+  const res = await fetch(API_BASE + path, body === undefined ? undefined : {
+    method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) });
   if (!res.ok) {
-    const body = await res.json().catch(() => ({}));
-    throw new Error((body as { error?: string }).error ?? `Request failed (${res.status})`);
+    const problem = await res.json().catch(() => ({}));
+    throw new Error((problem as { error?: string }).error ?? `Request failed (${res.status})`);
   }
   return res.json() as Promise<T>;
 }
