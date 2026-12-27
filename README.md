@@ -2,19 +2,19 @@
 
 # 🧭 Waypoint · Steam Game Recommender
 
-**Seven models through one evaluation harness, and explanations that were checked rather than asserted.**
+**Seven models through one evaluation harness, and explanations that are computed, then checked.**
 
-[![Python](https://img.shields.io/badge/Python-3.9+-3776AB?style=for-the-badge&logo=python&logoColor=white)](https://python.org)
+[![Python](https://img.shields.io/badge/Python-3.11+-3776AB?style=for-the-badge&logo=python&logoColor=white)](https://python.org)
 [![PyTorch](https://img.shields.io/badge/BPR-From%20Scratch-EE4C2C?style=for-the-badge&logo=pytorch&logoColor=white)](https://pytorch.org)
 [![Flask](https://img.shields.io/badge/API-Flask-000000?style=for-the-badge&logo=flask&logoColor=white)](https://flask.palletsprojects.com)
 [![TypeScript](https://img.shields.io/badge/UI-Vite%20%2B%20TypeScript-3178C6?style=for-the-badge&logo=typescript&logoColor=white)](https://vitejs.dev)
-[![Faithfulness](https://img.shields.io/badge/Faithfulness-52%25-f0a868?style=for-the-badge)](.)
-[![Tests](https://img.shields.io/badge/Tests-29%20passing-2ea44f?style=for-the-badge)](.)
+[![Explanations](https://img.shields.io/badge/Explanations-95%25%20survive%20retraining-f0a868?style=for-the-badge)](.)
+[![Tests](https://img.shields.io/badge/Tests-82%20passing-2ea44f?style=for-the-badge)](.)
 [![Deployment](https://img.shields.io/badge/Deployment-Vercel-000000?style=for-the-badge&logo=vercel&logoColor=white)](https://steam-recommender-xai-eta.vercel.app/)
 
 <br/>
 
-*UCSD Steam reviews · 6,684 players · 2,758 games · full catalogue ranking · no sampled negatives*
+*UCSD Steam reviews · 5,794 players · 2,610 games · full catalogue ranking · no sampled negatives*
 
 </div>
 
@@ -24,7 +24,7 @@
 
 [![Open Live App](https://img.shields.io/badge/Open%20Live%20App%20%F0%9F%9A%80-000000?style=for-the-badge&logo=vercel&logoColor=white)](https://steam-recommender-xai-eta.vercel.app/)
 
-The app is deployed on Vercel, running the same Flask API and Vite front end described below. Open it, pick a player under Live Recommendations, and the counterfactual explanations are computed on that request, against the same trained factors the results table reports.
+The app is deployed on Vercel, running the same Flask API and Vite front end described below. Open it, pick a player under Live Recommendations, and the counterfactual explanations are computed on that request, by the same kind of model the results table reports, trained on all the data.
 
 ---
 
@@ -35,42 +35,43 @@ The app is deployed on Vercel, running the same Flask API and Vite front end des
 | | |
 |:---|:---|
 | **Summary** | Recommends Steam games, names the games in your library behind each pick, then checks whether that reason holds. |
-| **Problem** | Recommenders say "because you played X" and nobody tests it. Their accuracy is often scored against 99 random games instead of the whole catalogue, which flatters them about fourfold. |
+| **Problem** | Recommenders say "because you played X" and nobody tests it. Their accuracy is often scored against 99 random games instead of the whole catalogue, which flatters them about threefold. |
 | **Who it's for** | Players picking what to play next, and anyone deciding whether a recommender's numbers and reasons can be trusted. |
 | **Existing approaches** | Store recommendations state a reason without verifying it. SHAP and LIME usually explain a side model, not the one doing the ranking. Popularity is rarely shown as a baseline. |
-| **Insight** | A "because you played X" explanation is a causal claim, so you can test it: remove X, refit, look again. The evaluation protocol, not the model, produced most of this project's original 0.52 score. |
-| **Solution** | Seven models through one full-catalogue harness, counterfactual explanations checked by carrying them out (52% hold), and a live app that computes them per request. |
+| **Insight** | A "because you played X" explanation is a causal claim, so you can test it: remove X and look again. Most of this project's original 0.52 score came from the evaluation protocol, not the model. |
+| **Solution** | Seven models through one full-catalogue harness, exact counterfactual explanations (95% still hold after retraining), and a live app that computes them in milliseconds. |
 | **Where to see it** | [Live demo](https://steam-recommender-xai-eta.vercel.app/) · source in this repo |
 
 </div>
 
 ---
 
-## 🎬 Live Demo
-
-[![Open Live App](https://img.shields.io/badge/Open%20Live%20App%20%F0%9F%9A%80-000000?style=for-the-badge&logo=vercel&logoColor=white)](https://steam-recommender-xai-eta.vercel.app/)
-
-The app is deployed on Vercel, running the same Flask API and Vite front end described below. Open it, pick a player under Live Recommendations, and the counterfactual explanations are computed on that request, against the same trained factors the results table reports.
-
----
-
 ## 📖 What This Project Is
 
-Waypoint recommends Steam games and tells you which games in your own library are holding each recommendation up. It runs seven models through a single evaluation harness so the numbers can actually be compared, and it verifies its own explanations by carrying them out instead of trusting them.
+Waypoint recommends Steam games and tells you which games in your own library decide each recommendation. Seven models run through one evaluation harness, tuned the same way, so their numbers can be compared.
 
-That second part is the reason the project exists in this form. A recommender that says "you might like Rust because you played Counter-Strike" is making a causal claim, and the claim is testable: remove those games, refit the user, and see whether Rust still gets recommended. Roughly half the time here, it does not. That number is in the results below rather than quietly left out.
+A recommender that says "you might like Rust because you played Counter-Strike" is making a causal claim, and the claim is testable: take those games away and see whether Rust is still recommended. Here that is computed exactly for every recommendation. When no small set of games decides it, the text says so.
 
-The headline finding is not flattering. A non-personalised popularity baseline beats every personalised model on ranking accuracy while recommending about fifteen games to all 1,500 evaluated users. Reporting that was the point.
+On data this sparse, popularity is very hard to beat. The served model does it on a random split by a small, statistically clear margin. On a time-based split it is ahead, but not by enough to be sure.
 
 ---
 
 ## 🖥️ The Application
 
-A Flask JSON API serves a Vite and TypeScript front end, with live inference against the trained factors. The same setup runs locally or on Vercel.
+A Flask JSON API serves a Vite and TypeScript front end, with live inference. The same setup runs locally or on Vercel.
 
-Three pages. **Results** is the full evaluation report with the charts drawn from `results.json` at load time. **Live Recommendations** picks a real player from the training data and returns ten games, each with the counterfactual explanation attached. **New Player** is the cold start path, genre filtered and sentiment ranked, for someone with no history at all.
+Three pages. **Results** is the full evaluation report with the charts drawn from `results.json` at load time. **Live Recommendations** picks a real player from the training data and returns ten games, each with its explanation. **New Player** is the cold start path, filtered by genre and ranked by reviews, for someone with no history at all.
 
-The hero renders 2,758 games as a point cloud with 6,276 edges between genuine 64 dimensional nearest neighbours, so the thing that looks like a network is the model's own similarity structure rather than decoration.
+The hero renders 2,610 games as a point cloud, with edges between games the served model treats alike.
+
+| Endpoint | Purpose |
+|:---|:---|
+| `GET /api/users` | Sample players |
+| `GET /api/recommend/<id>?n=10` | Recommendations for a player in the data |
+| `POST /api/recommend` | Recommendations from any 1 to 50 games: `{"items": [361, 2274], "n": 10}` |
+| `GET /api/games?q=portal` | Find a game and its `item_idx` |
+| `GET /api/cold-start?genre=RPG` | Best-reviewed games in the chosen genres |
+| `GET /api/results` | The evaluation report |
 
 ---
 
@@ -78,11 +79,11 @@ The hero renders 2,758 games as a point cloud with 6,276 edges between genuine 6
 
 <div align="center">
 
-|  | 🏆 Best NDCG@10 | 🔍 Faithfulness | 🎮 Games | 👥 Players | 🧪 Models | ✅ Tests |
+|  | 🏆 Best NDCG@10 | 🔍 Explanations that survive retraining | ⚡ Recommend + explain | 🎮 Games | 👥 Players | ✅ Tests |
 |:---:|:---:|:---:|:---:|:---:|:---:|:---:|
-| **Value** | **0.1501** | **52% ±7.7%** | **2,758** | **6,684** | **7** | **29** |
+| **Value** | **0.1619** | **94.7% ±3.6%** | **7 ms** | **2,610** | **5,794** | **82** |
 
-*The best score belongs to the popularity baseline, not to anything personalised.*
+*EASE with a small popularity boost, random split. Popularity alone scores 0.1562. Response time is the median on a laptop.*
 
 </div>
 
@@ -95,15 +96,17 @@ The hero renders 2,758 games as a point cloud with 6,276 edges between genuine 6
 | Detail | Value |
 |:---|:---|
 | 📚 Source | UCSD Steam review data |
-| 👥 Players (3 or more interactions) | 6,684 |
-| 🎮 Games | 2,758 |
-| 🔗 Interactions | 31,799 |
-| 🕳️ Density | 0.17% |
+| 👥 Players (3 or more positive reviews) | 5,794 |
+| 🎮 Games | 2,610 |
+| 🔗 Reviews kept | 28,233, of which 25,930 positive |
+| 🕳️ Density | 0.19% |
 | ✂️ Splits | Random and temporal, both evaluated |
-| 👤 Evaluation cohort | 1,500 users, shared by every model |
-| 🎲 Seeds | 3, with 95% intervals on the stochastic models |
+| 👤 Evaluated players | All 5,794 (random), all 1,490 with a later review (temporal) |
+| 🎲 Repeats | 3 random splits; 3 BPR seeds on the temporal split |
 
 </div>
+
+Repeat reviews of the same game are collapsed to the latest before splitting. Left in, the same pair could land in both train and test, where it could never be recommended. Only positive reviews are learned from or used as targets; games a player reviewed negatively are still hidden from their recommendations.
 
 Steam stamps a posting date on every review (`Posted November 5, 2011.`), except for reviews written in the year the data was scraped, which drop the year (`Posted June 24.`). Those need a year before a temporal split means anything.
 
@@ -122,7 +125,7 @@ flowchart TD
     classDef eval  fill:#065f46,color:#fff,stroke:#064e3b,rx:8
     classDef app   fill:#b45309,color:#fff,stroke:#92400e,rx:8
 
-    A["🎮 Steam reviews, UCSD<br/>keep players with 3+ interactions"]:::data
+    A["🎮 Steam reviews, UCSD<br/>latest review per game, players with 3+ positive"]:::data
     B["📅 Yearless dates imputed to 2016<br/>derived from the Oct to Dec gap"]:::data
     A --> B
 
@@ -133,7 +136,7 @@ flowchart TD
 
     subgraph MODELS["🧪 Seven models, one harness"]
         M1["Baselines<br/>Popularity · ItemKNN · EASE"]:::model
-        M2["Matrix factorisation<br/>BPR, NumPy reference<br/>and batched PyTorch"]:::model
+        M2["Matrix factorisation<br/>BPR in PyTorch,<br/>checked against NumPy"]:::model
         M3["Content and hybrid<br/>22 flags · BPR blend"]:::model
     end
 
@@ -147,8 +150,8 @@ flowchart TD
     MODELS --> EV
     CAL --> EV
 
-    EX["🔍 Counterfactual explanation<br/>user factor refit, item factors frozen"]:::rank
-    FA["✅ Faithfulness check<br/>carry the claim out, see if it holds"]:::eval
+    EX["🔍 Counterfactual explanation<br/>exact, from the item weights"]:::rank
+    FA["✅ Retraining check<br/>does the claim survive a refit?"]:::eval
     MODELS --> EX
     EX --> FA
 
@@ -156,7 +159,7 @@ flowchart TD
     UI["💻 Vite + TypeScript front end<br/>report · live recommendations · cold start"]:::app
     EV --> API
     FA --> API
-    M2 --> API
+    M1 -->|EASE + popularity| API
     API --> UI
 ```
 
@@ -166,12 +169,12 @@ flowchart TD
 |:---|:---|
 | 🥇 Ranking protocol | Full catalogue with training items masked |
 | 📏 Metrics | NDCG, MAP, Recall, HitRate at 10, plus Coverage and Gini |
-| 🧮 BPR | Two implementations, NumPy reference and batched PyTorch, checked against each other |
-| ⚙️ BPR training | 50 epochs, per batch L2 on gathered embeddings |
-| 🧊 EASE | Closed form shallow autoencoder (Steck 2019) |
+| 🏅 Served model | EASE (Steck 2019) plus a small popularity term, 200 weights per game |
+| 🎛️ Tuning | Every model searched on validation data, one setting each for both splits |
+| 📐 Significance | Paired bootstrap over players, Holm-adjusted across models |
+| 🧮 BPR | PyTorch, checked against a NumPy reference (`--parity`) |
 | ⚖️ Calibration | Steck (2018) re-ranking with KL miscalibration, swept over five lambda values |
-| 🔍 Explanation | Counterfactual removal with user factor refitting, minimal set search after ACCENT |
-| 🎯 Faithfulness | 150 explanations verified by actually performing the removal |
+| 🔍 Explanation | Smallest set of up to 3 of the player's games that decides a recommendation, after ACCENT |
 
 </div>
 
@@ -179,119 +182,93 @@ flowchart TD
 
 ## 📊 Evaluation Results
 
-Full catalogue ranking, one 1,500 player cohort shared by every model, 3 seeds with 95% intervals on the stochastic ones. Coverage and Gini are from the random split.
+Full catalogue ranking, every eligible player. Intervals are 95% across players. "vs popularity" is the paired difference, with ✓ where it is significant after correcting for multiple comparisons.
 
 <div align="center">
 
-| Model | NDCG@10 (random) | NDCG@10 (temporal) | Coverage | Gini |
-|:---|:---:|:---:|:---:|:---:|
-| 🥇 Popularity | **0.1501** | **0.0858** | 0.0054 | 0.9961 |
-| EASE | 0.1474 | 0.0708 | 0.2491 | 0.9732 |
-| BPR | 0.1297 ±0.0078 | 0.0587 ±0.0029 | 0.4503 | 0.9304 |
-| Hybrid | 0.1253 ±0.0096 | 0.0560 ±0.0058 | 0.4686 | 0.9248 |
-| ItemKNN | 0.0869 | 0.0458 | **0.7643** | **0.6857** |
-| Calibrated (λ=0.5) | 0.0769 | 0.0441 | 0.4793 | 0.9146 |
-| Content only | 0.0107 | 0.0072 | 0.7281 | 0.7596 |
+| Model | NDCG@10 (random) | vs popularity | NDCG@10 (temporal) | vs popularity | Coverage |
+|:---|:---:|:---:|:---:|:---:|:---:|
+| 🥇 **EASE + popularity (served)** | **0.1619** ±0.0057 | +0.0057 ✓ | **0.0897** ±0.0107 | +0.0034 | 8.2% |
+| ItemKNN + popularity | 0.1618 ±0.0058 | +0.0055 ✓ | 0.0894 ±0.0107 | +0.0032 ✓ | 5.0% |
+| Popularity | 0.1562 ±0.0057 | | 0.0862 ±0.0103 | | 0.6% |
+| Hybrid | 0.1423 ±0.0052 | −0.0139 ✓ | 0.0807 ±0.0100 | −0.0055 ✓ | 5.3% |
+| BPR | 0.1333 ±0.0048 | −0.0230 ✓ | 0.0815 ±0.0098 | −0.0048 ✓ | 1.2% |
+| Calibrated (λ=0.5) | 0.1255 ±0.0044 | −0.0308 ✓ | 0.0739 ±0.0086 | −0.0123 ✓ | 30.7% |
+| Content only | 0.0132 ±0.0016 | −0.1431 ✓ | 0.0113 ±0.0038 | −0.0749 ✓ | 95.6% |
 
 </div>
 
-**A non-personalised baseline wins.** Popularity takes the top NDCG while covering 0.54% of the catalogue at a Gini of 0.996, which is roughly the same fifteen games shown to all 1,500 players. Judged on accuracy alone this project would have declared success for the least useful system it built. Coverage and Gini sit in the same table for that reason.
+Coverage is from the random split.
 
-**The hybrid does not beat plain BPR.** 0.1253 against 0.1297, intervals overlapping. The content component scores 0.0107 by itself, so blending it in mostly adds noise. Twenty two hand picked genre and tag flags do not carry enough signal to help.
+**The gain is real but small.** The served model finds about 4% more than a popularity list and shows 13 times as many different games. EASE and ItemKNN are level on accuracy; EASE is served because it covers more of the catalogue.
 
-**Where the original 0.5203 went.** An earlier version of this project reported 0.5203. Same data, same model, two protocols:
+**Tuning changed the story.** An earlier version concluded that popularity beats every personalised model. The baselines had never been tuned. The popularity term matters most: without it EASE scores 0.1539 and 0.0777, no better than popularity, though it shows 42% of the catalogue. The boost was chosen by a rule fixed in advance: the most varied setting that costs no accuracy on validation data.
+
+**BPR is a poor fit here.** Its best setting is so heavily regularised that it recommends 1% of the catalogue. Adding a popularity boost brings it level with popularity and no further.
+
+**Where the original 0.5203 went.** Scoring one random split's players against 99 random games instead of the whole catalogue gives 0.4995 instead of 0.1631, about three times higher for the same model.
+
+**Calibration trade-off**, swept over λ on 300 players, so not directly comparable to the table above:
 
 <div align="center">
 
-| Protocol | NDCG@10 |
-|:---|:---:|
-| 99 sampled negatives | 0.4951 |
-| Full catalogue | 0.1266 |
+| λ | NDCG@10 | KL miscalibration |
+|:---:|:---:|:---:|
+| 0.00 | 0.1599 | 1.2251 |
+| 0.25 | 0.1421 | 0.6338 |
+| 0.50 | 0.1217 | 0.4091 |
+| 0.75 | 0.1020 | 0.1997 |
+| 1.00 | 0.0633 | 0.0397 |
 
 </div>
-
-That is 3.91x of inflation. Together with an IDCG bug it accounts for essentially all of the original figure. Moving from a random to a temporal split costs roughly another half, and it costs the personalised models more than Popularity (−54.7% against −42.8%), which is what should happen once a random split stops leaking a player's future into training.
-
-**Calibration trade-off**, swept over λ. This sweep runs on the first 300 players of the cohort rather than all 1,500, so its coverage and NDCG are not directly comparable to the table above:
-
-<div align="center">
-
-| λ | NDCG@10 | KL miscalibration | Coverage |
-|:---:|:---:|:---:|:---:|
-| 0.00 | 0.1054 | 1.1123 | 0.1831 |
-| 0.25 | 0.0873 | 0.5454 | 0.1885 |
-| 0.50 | 0.0718 | 0.2679 | 0.1958 |
-| 0.75 | 0.0564 | 0.0756 | 0.2016 |
-| 1.00 | 0.0415 | 0.0378 | 0.1933 |
-
-</div>
-
-**BPR parity.** NumPy 0.1430 against PyTorch 0.1297 ±0.0078. Inside the 0.02 absolute tolerance the check uses, though the NumPy reference is genuinely a little ahead rather than the two landing identical.
 
 ---
 
 ## 🔍 What the Explanations Look Like
 
-Each recommendation names the games in the player's own library that hold it up, found by removing candidates and refitting the player's latent vector with item factors held fixed.
-
-<details>
-<summary>🎯 Rust</summary>
+The served score is a sum: one weight for each game the player likes, plus popularity. Removing a game changes the score by exactly its weight, so the effect on the list is computed, not estimated. The explanation is the smallest set of the player's games whose removal drops the recommendation out of the top 10.
 
 ```
-Rust was recommended because you played Counter-Strike: Global Offensive,
-Ryse: Son of Rome and XCOM: Enemy Unknown.
+Dota 2 was recommended because you played Team Fortress 2 and Counter-Strike:
+Global Offensive. Without them, No More Room in Hell would take its place.
+
+Team Fortress 2 was recommended because you played PAYDAY 2.
+Without it, PlanetSide 2 would take its place.
+
+Garry's Mod is recommended because it is widely played,
+not because of a particular game of yours.
 ```
-</details>
 
-<details>
-<summary>🎯 Left 4 Dead 2</summary>
+Measured on 5,000 recommendations to 500 players:
 
-```
-Left 4 Dead 2 was recommended because you played Team Fortress 2
-and Five Nights at Freddy's 2.
-```
-</details>
+<div align="center">
 
-<details>
-<summary>🎯 DayZ</summary>
+| Games removed | Chosen by the explanation | Most popular first | At random |
+|:---:|:---:|:---:|:---:|
+| 1 | **39.8%** | 24.1% | 12.7% |
+| 2 | **53.6%** | 32.5% | 22.3% |
+| 3 | **58.1%** | 32.4% | 25.9% |
 
-```
-DayZ was recommended because you played Day of Defeat: Source
-and Garry's Mod.
-```
-</details>
+*Share of recommendations that leave the top 10.*
 
-<details>
-<summary>🎯 Borderlands 2</summary>
+</div>
 
-```
-Borderlands 2 was recommended because you played XCOM® 2
-and Team Fortress 2.
-```
-</details>
+- **61% of recommendations are decided by three or fewer of the player's games**, 1.4 on average. The rest say they are not.
+- **94.7% ±3.6% of 150 claims also survive retraining** the whole model without the named games. The live calculation holds the item weights fixed; this checks that the shortcut does not change the answer.
 
-<details>
-<summary>🎯 Garry's Mod</summary>
-
-```
-Garry's Mod was recommended because you played
-Counter-Strike: Global Offensive.
-```
-</details>
-
-<br/>
-
-> **Faithfulness: 52.0% ±7.7%** across 150 checked explanations. About half of these claims survive being carried out. Raising the user factor refit from 400 steps to 3,000 does not move the number (64%, 60%, 63% on the samples tested), so this is a property of the explanations themselves and not an under converged refit. Half is a poor score and it is reported because it is the measured one.
+An earlier version reported 52% faithfulness. That figure measured a different method, which refitted a separate player vector with random noise, so the two numbers are not directly comparable.
 
 ---
 
 ## 🧹 What This Replaced
 
-The first version of this project had three flaws worth naming, because fixing them is most of what the current version is.
+The first version of this project had flaws worth naming, because fixing them is most of what the current version is.
 
 **The headline metric measured the wrong model.** The evaluation loop scored plain BPR while the output was labelled "hybrid recommender", so the content blend and both fairness re-rankers were never measured for ranking accuracy at all. There were no baselines either, which left the number uninterpretable even on its own terms.
 
 **The explanations explained a model that played no part in ranking.** SHAP and LIME were applied to a RandomForest trained on 22 item attributes with no user representation anywhere in it. It could not answer "why was this recommended to *me*", having no notion of a user. That analysis is still here, relabelled as what it actually is: a catalogue level attribute study.
+
+**The next version explained a model that was not quite the one ranking.** It refitted the player for every explanation, so about a fifth of recommended games were not in the refitted top 10 to begin with. Ranking and explanation now use the same weights.
 
 **The app claimed to be interactive and was not.** It read two numbers from a JSON file and displayed stored images. The cold start method the copy advertised was never called by anything.
 
@@ -301,37 +278,28 @@ The first version of this project had three flaws worth naming, because fixing t
 
 ```
 waypoint/
-├── 🚀 train.py                    full pipeline: download, train, evaluate, write results.json
-├── 🌐 app.py                      Flask JSON API and static host for the built front end
-├── 📄 requirements.txt
-│
-├── 📂 core/
-│   ├── data.py                    download, parse, filter, encode, features, both splits
-│   ├── recommender.py             NumPy BPR reference plus hybrid, fair, diverse, cold start
-│   ├── recommender_torch.py       batched PyTorch BPR, faster and differentiable
-│   ├── baselines.py               Popularity, ItemKNN, EASE
-│   ├── evaluation.py              shared harness: NDCG, MAP, Recall, HitRate, Coverage, Gini
-│   ├── calibration.py             Steck 2018 calibrated re-ranking and KL miscalibration
-│   ├── explain.py                 counterfactual explanation and faithfulness scoring
-│   ├── persistence.py             saves and loads factors so the app can serve live inference
-│   ├── xai.py                     catalogue level attribute analysis (SHAP and LIME)
-│   ├── bias.py                    popularity bias measurement and mitigations
-│   └── plotstyle.py               dark matplotlib theme for the generated figures
-│
-├── 📂 frontend/src/
-│   ├── main.ts                    router and bootstrap
-│   ├── brand/logo.ts              the Waypoint mark, one path
-│   ├── hero/cloud.ts              WebGL2 point cloud and neighbour network
-│   ├── background/field.ts        parallax starfield behind the page
-│   ├── charts/                    scatter, bars, slope, calibration, pipeline flow
-│   ├── pages/                     report, recommend, coldstart
-│   └── styles/                    tokens and base
-│
-├── 📂 tests/                      29 tests: metrics, calibration, torch parity, layout
-└── 📂 static/                     13 generated figures and the embedding projection
+├── train.py                    train, evaluate, write results.json, static/ and artifacts/
+├── app.py                      Flask routes, validation, caching
+├── tuned.json                  settings chosen by core/tuning.py
+├── results.json                the evaluation report
+├── core/
+│   ├── data.py                 download, clean, both splits
+│   ├── baselines.py            Popularity, ItemKNN, EASE, popularity boost
+│   ├── recommender.py          NumPy BPR reference, content, hybrid
+│   ├── recommender_torch.py    batched PyTorch BPR
+│   ├── tuning.py               validation search for every model
+│   ├── evaluation.py           shared harness, bootstrap, Holm correction
+│   ├── calibration.py          Steck 2018 calibrated re-ranking
+│   ├── explain.py              exact counterfactuals and how they are measured
+│   ├── persistence.py          model files (no pickle) and the hero projection
+│   ├── serving.py              what the API answers; needs only NumPy
+│   └── xai.py, bias.py, plotstyle.py    catalogue figures
+├── artifacts/                  model.npz and catalog.json, loaded by the server
+├── frontend/                   Vite and TypeScript UI
+├── static/                     generated figures and the hero projection
+├── docs/ui-followups.md        UI text to update for the new results
+└── tests/
 ```
-
-> The `core/` grouping above is for reading. The modules currently sit at the repository root next to `train.py` and `app.py`.
 
 ---
 
@@ -344,7 +312,7 @@ cd steam-recommender-xai
 pip install -r requirements.txt
 ```
 
-`requirements.txt` is deliberately just what `app.py` needs to serve a request: Flask, numpy, pandas, scipy, scikit-learn, joblib, tqdm. Training, the generated figures and the test suite need more on top (matplotlib, shap, lime, torch, pytest):
+`requirements.txt` is only what the server needs: Flask and NumPy. Training, figures and tests need more:
 
 ```bash
 pip install -r requirements-train.txt
@@ -362,7 +330,7 @@ This step is not optional. Flask serves a built bundle, so skipping it leaves `f
 python train.py
 ```
 
-Downloads the data on first run, trains every model, writes `results.json` and the figures.
+Downloads the data on first run, then writes `results.json`, `static/` and `artifacts/`. A trained model is already in the repository, so this step is optional. It refuses to publish if the served model does not beat BPR or falls below popularity.
 
 **4. Serve**
 ```bash
@@ -375,11 +343,11 @@ Then open `http://localhost:5000`.
 <summary>⚙️ Useful flags and individual steps</summary>
 
 ```bash
-# more seeds and a larger evaluation cohort
-python train.py --seeds 5 --eval-users 2000
+# choose every model's settings again on validation data (slow)
+python -m core.tuning
 
-# smoke test: skips calibration, XAI and bias
-python train.py --quick --seeds 1
+# also compare the NumPy and PyTorch BPR (slow; the published run includes it)
+python train.py --parity
 
 # tests
 python -m pytest tests/ -q
@@ -392,19 +360,22 @@ python -m pytest tests/ -q
 
 This is a portfolio project on a small dataset, and several results should be read with that in mind.
 
-The interaction matrix is 0.17% dense across 6,684 players and 2,758 games, which is thin enough that a popularity baseline is genuinely hard to beat. That is a real property of the data, not only of the models. The content signal comes from 22 hand picked genre and tag flags, and at 0.0107 NDCG it barely functions on its own, which is why the hybrid gains nothing from it.
+The matrix is 0.19% dense and half the players have only a handful of positive reviews. That leaves little to personalise with, which is why popularity is so strong and why the gains here are small.
 
-Explanation faithfulness at 52% is the weakest number here. The counterfactual search finds a minimal set that changes the ranking under refitting, but roughly half the time the claim does not reproduce, and the refit budget is not the cause. Ranking is implicit feedback only, so a review means interaction rather than enjoyment, and nothing distinguishes a game someone loved from one they refunded.
+A review is not a purchase or a playtime record, and all reviews come from one set of Australian users up to 2016. On the temporal split, 58 of the 1,490 players had no earlier history and simply get popular games.
+
+The three random splits and the temporal split are cut from the same reviews, so a game held out for testing in one can appear in another's validation data. Only one or two settings per model were chosen that way, so the effect should be negligible, but it is not zero.
+
+Explanations describe the model, not the player: they say which games drive a recommendation, not whether the player will enjoy it.
 
 <div align="center">
 
 | 🔧 Possible improvement | 📈 Expected effect |
 |:---|:---|
-| Learned item embeddings instead of 22 flags | Content component that contributes rather than adds noise |
-| Sequence model (SASRec, GRU4Rec) | Uses interaction order, which the temporal split rewards |
-| Playtime or review sentiment as signal | Separates enjoyed from merely owned |
+| Text embeddings of game descriptions instead of 22 flags | Content component that carries real signal |
+| Longer histories, then a sequence model (SASRec) | Uses interaction order; too little of it here |
+| Playtime as signal | Separates enjoyed from merely reviewed |
 | Larger catalogue and longer history | Weakens the popularity baseline's advantage |
-| Wider faithfulness sweep across explainers | Shows whether 52% is this method or the whole approach |
 
 </div>
 
@@ -415,7 +386,12 @@ Explanation faithfulness at 52% is the weakest number here. The counterfactual s
 - Steck, *Calibrated Recommendations*, RecSys 2018
 - Steck, *Embarrassingly Shallow Autoencoders for Sparse Data*, WWW 2019
 - Tran et al., *Counterfactual Explanations for Neural Recommenders*, SIGIR 2021
-- Koh and Liang, *Understanding Black-box Predictions via Influence Functions*, ICML 2017
+- Baklanov et al., *Refining Fidelity Metrics for Explainable Recommendations*, SIGIR 2025
+- Ferrari Dacrema et al., *A Troubling Analysis of Reproducibility and Progress in Recommender Systems Research*, arXiv 1911.07698
+- Rendle et al., *Revisiting the Performance of iALS on Item Recommendation Benchmarks*, RecSys 2022
+- Milogradskii et al., *Revisiting BPR*, RecSys 2024
+- Gusak et al., *Time to Split*, RecSys 2025
+- Ihemelandu and Ekstrand, *Inference at Scale*, SIGIR 2023
 - Hidasi and Czapp, *Widespread Flaws in Offline Evaluation of Recommender Systems*, RecSys 2023
 
 ---

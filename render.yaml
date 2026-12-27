@@ -1,21 +1,19 @@
-# Deploys app.py as a single web service: Flask serving both the JSON API
-# and the built frontend bundle from one origin, exactly as `python app.py`
-# does locally. This is the path that needs no CORS configuration and no
-# VITE_API_BASE -- see api.ts and app.py for the split-host alternative.
+# Deploys app.py as one web service: Flask serves the JSON API and the built
+# front end from one origin, so no CORS setting or VITE_API_BASE is needed.
 #
-# What this build step does NOT do: run train.py. results.json and
-# static/embedding.json are committed to the repo, so the Results page works
-# from a fresh deploy with no training step. artifacts/model.joblib is not
-# committed (it's in .gitignore), so Live Recommendations and New Player will
-# answer 503 "No trained model found" until that file exists on this host --
-# see the note in .gitignore for the two ways to resolve that.
+# Training does not run here. results.json, static/ and artifacts/ are committed
+# together by `python train.py`.
 services:
   - type: web
     name: waypoint
     runtime: python
     plan: free
     buildCommand: |
-      pip install -r requirements.txt
-      npm --prefix frontend install
+      pip install -r requirements.txt gunicorn==23.0.0
+      npm --prefix frontend ci
       npm --prefix frontend run build
-    startCommand: python app.py
+    startCommand: gunicorn app:app --bind 0.0.0.0:$PORT --workers 1 --threads 4
+    healthCheckPath: /api/users
+    envVars:
+      - key: PYTHON_VERSION
+        value: 3.13.3

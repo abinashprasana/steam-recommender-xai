@@ -30,7 +30,7 @@ from core.calibration import (CalibratedRecommender, build_genre_map, calibrated
 from core.data import RANDOM_SEED, items_by_user, load_dataset, make_split, make_temporal_split
 from core.evaluation import evaluate_users, holm, mean_ci, paired_bootstrap, spread
 from core.explain import Explainer, explanation_report
-from core.persistence import ARTIFACT_DIR, dump_embedding_projection, save_model
+from core.persistence import ARTIFACT_DIR, dump_embedding_projection, item_vectors, save_model
 from core.recommender import BayesianPersonalizedRanking, ContentRecommender, HybridRecommender
 from core.tuning import SPLIT_SEEDS, TUNED_PATH, Fold, fit_bpr
 from core.xai import run_xai
@@ -227,12 +227,12 @@ def main():
     everything = build_csr(data.df, data.n_users, data.n_items)
 
     print("\n=== Training BPR ===", flush=True)
-    jobs = ([(f.csr, 42) for f in random_folds] + [(temporal.csr, s) for s in BPR_SEEDS] + [(everything, 42)])
+    jobs = [(f.csr, 42) for f in random_folds] + [(temporal.csr, s) for s in BPR_SEEDS]
     bprs = Parallel(n_jobs=args.jobs)(delayed(fit_bpr)(csr, tuned['BPR'], s) for csr, s in jobs)
 
     print("\n=== Evaluation ===", flush=True)
     random_runs = [(f, build_models(f, b, data, tuned)) for f, b in zip(random_folds, bprs[:3])]
-    temporal_runs = [(temporal, build_models(temporal, b, data, tuned)) for b in bprs[3:6]]
+    temporal_runs = [(temporal, build_models(temporal, b, data, tuned)) for b in bprs[3:]]
     results, ndcg = {}, {}
     versus = {}
     for split, runs, png in (('random_split', random_runs, 'model_comparison'),
@@ -287,7 +287,7 @@ def main():
     known = items_by_user(data.df)
     liked = items_by_user(data.df, positive_only=True)
     save_model(ease.B, TOPK_WEIGHTS, live.prior, liked, known, data)
-    dump_embedding_projection(bprs[6].item_factors, data.games)
+    dump_embedding_projection(item_vectors(ease.B), data.games)
 
     names = [g['app_name'] or g['title'] or f'item {i}' for i, g in data.games.iterrows()]
     users = np.random.RandomState(RANDOM_SEED).choice(data.n_users, EXPLAIN_USERS, replace=False).tolist()

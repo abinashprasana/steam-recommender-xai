@@ -80,9 +80,22 @@ def load_model(path=ARTIFACT_DIR):
 PROJECTION_PATH = os.path.join('static', 'embedding.json')
 
 
+def item_vectors(B, dims=64, seed=42):
+    """Low-dimensional game vectors from the served item weights.
+
+    Two games end up close when the model draws on them, and recommends them, in
+    similar ways. Rows are scaled to unit length because raw magnitude mostly
+    reflects how widely played a game is, which would flatten the map to a line.
+    """
+    from sklearn.utils.extmath import randomized_svd
+    U, S, Vt = randomized_svd(np.asarray(B, dtype=np.float64), n_components=dims, random_state=seed)
+    F = np.hstack([U * np.sqrt(S), Vt.T * np.sqrt(S)])
+    return F / np.maximum(np.linalg.norm(F, axis=1, keepdims=True), 1e-12)
+
+
 def dump_embedding_projection(item_factors, games_in_use, path=PROJECTION_PATH,
                               n_components=3):
-    """Project the learned item factors to 3D for the site's hero.
+    """Project the served model's game vectors to 3D for the site's hero.
 
     The hero renders the real catalogue rather than generic particles: points
     that sit near each other are games the model considers similar, so the
@@ -128,12 +141,10 @@ def dump_embedding_projection(item_factors, games_in_use, path=PROJECTION_PATH,
 def _similarity_graph(F, xyz, k=4, max_len=0.5):
     """The model's own nearest-neighbour graph, filtered so it can be drawn.
 
-    Neighbours are found in the full 64-dimension factor space, so every edge is
-    a real statement about what the recommender considers similar. Measured
-    against a projected cloud diameter of ~2.9, though, raw 64-dim neighbours
-    have a median projected length of 0.357 and a maximum of 1.496 -- half of
-    them would cross the cloud and render as noise. Edges the projection could
-    not keep close are therefore dropped rather than drawn misleadingly.
+    Neighbours are found in the full vector space, so every edge is
+    a real statement about what the recommender considers similar. Neighbours the
+    projection could not keep close are dropped, since drawing them would show long
+    lines across the cloud that mean nothing.
 
     Returns a flat index array and a per-edge phase, so pulses sweep outward
     through the graph instead of every edge flashing at once.
