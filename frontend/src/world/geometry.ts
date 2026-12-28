@@ -6,10 +6,12 @@ import { mergeGeometries } from 'three/examples/jsm/utils/BufferGeometryUtils.js
 import { INK, rgb } from './inks';
 
 /** Small models built from primitives. Each part carries its ink as a vertex colour. */
-type Part = [BufferGeometry, string, (g: BufferGeometry) => unknown];
+type Part = [BufferGeometry, string, (g: BufferGeometry) => unknown, Move?];
+/** How a part moves in the wind: turn or flutter, and the point it hangs from. */
+type Move = [kind: 1 | 2, x: number, y: number];
 
 function assemble(parts: Part[]): BufferGeometry {
-  const ready = parts.map(([g, ink, move]) => {
+  const ready = parts.map(([g, ink, move, wind]) => {
     const flat = g.index ? g.toNonIndexed() : g;
     move(flat);
     flat.deleteAttribute('uv');
@@ -18,6 +20,9 @@ function assemble(parts: Part[]): BufferGeometry {
     const colours = new Float32Array(n * 3);
     for (let i = 0; i < n; i++) colours.set(c, i * 3);
     flat.setAttribute('color', new BufferAttribute(colours, 3));
+    const sway = new Float32Array(n * 4);
+    if (wind) for (let i = 0; i < n; i++) sway.set(wind, i * 4);
+    flat.setAttribute('aMove', new BufferAttribute(sway, 4));
     return flat;
   });
   const out = mergeGeometries(ready);
@@ -60,19 +65,19 @@ export function props(): BufferGeometry[] {
     // Massively multiplayer: a camp of tents
     assemble([
       [cone(0.62, 0.95, 4), CLOTH, at(-0.25, 0.47, 0.1)], [cone(0.42, 0.7, 4), CLOTH, at(0.5, 0.35, -0.2)],
-      [rod(0.02, 0.02, 0.5, 4), INK.ink, at(-0.25, 1.1, 0.1)], [box(0.26, 0.15, 0.02), BRICK, at(-0.12, 1.26, 0.1)],
+      [rod(0.02, 0.02, 0.5, 4), INK.ink, at(-0.25, 1.1, 0.1)], [new BoxGeometry(0.4, 0.17, 0.02, 4), BRICK, at(-0.05, 1.26, 0.1), [2, -0.25, 1.26]],
     ]),
     // Strategy: a keep with a banner
     assemble([
       [box(0.85, 1.05, 0.85), STONE, at(0, 0.52, 0)],
       ...[[-1, -1], [-1, 1], [1, -1], [1, 1]].map(([x, z]) => [box(0.24, 0.24, 0.24), STONE, at(x * 0.31, 1.15, z * 0.31)] as Part),
-      [rod(0.025, 0.025, 0.8, 4), INK.ink, at(0, 1.4, 0)], [box(0.42, 0.24, 0.02), BRICK, at(0.22, 1.66, 0)],
+      [rod(0.025, 0.025, 0.8, 4), INK.ink, at(0, 1.4, 0)], [new BoxGeometry(0.6, 0.27, 0.02, 5), BRICK, at(0.31, 1.66, 0), [2, 0, 1.66]],
     ]),
     // Simulation: windmill
     assemble([
       [rod(0.28, 0.46, 1.2, 8), CLOTH, at(0, 0.6, 0)], [cone(0.36, 0.4, 8), BRICK, at(0, 1.4, 0)],
       ...[0, 1, 2, 3].map(i => [box(0.12, 0.85, 0.03), INK.snow,
-        g => g.translate(0, 0.5, 0).rotateZ(i * Math.PI / 2 + 0.4).translate(0, 1.2, 0.42)] as Part),
+        g => g.translate(0, 0.5, 0).rotateZ(i * Math.PI / 2 + 0.4).translate(0, 1.2, 0.42), [1, 0, 1.2]] as Part),
     ]),
     // RPG: a broken arch
     assemble([
@@ -171,6 +176,24 @@ export function beacon(): BufferGeometry {
     [new TorusGeometry(0.62, 0.06, 4, 12), INK.ink, t => t.rotateX(Math.PI / 2).translate(0, FIRE, 0)],
     [new TorusGeometry(0.46, 0.045, 4, 12), INK.ink, t => t.rotateX(Math.PI / 2).translate(0, 4.05, 0)],
   ]);
+  return g;
+}
+
+/** A small sailing boat, bow along +x, waterline at y = 0. */
+export function boat(): BufferGeometry {
+  return assemble([
+    [new ConeGeometry(0.62, 3, 4), INK.wood, g => g.rotateZ(-Math.PI / 2).scale(1, 0.55, 0.9).translate(0.2, 0.25, 0)],
+    [rod(0.05, 0.06, 2.9), INK.ink, at(0, 1.6, 0)],
+    [new ConeGeometry(1, 2.4, 3), INK.snow, g => g.scale(0.85, 1, 0.08).translate(-0.5, 1.75, 0)],
+    [new ConeGeometry(0.6, 1.8, 3), CLOTH, g => g.scale(0.9, 1, 0.08).translate(0.75, 1.4, 0)],
+  ]);
+}
+
+/** Two wings meeting at the body, one unit each way. */
+export function bird(): BufferGeometry {
+  const g = new BufferGeometry();
+  g.setAttribute('position', new BufferAttribute(new Float32Array([
+    0, 0, 0.34, 0, 0, -0.3, 1, 0, -0.32, 0, 0, 0.34, -1, 0, -0.32, 0, 0, -0.3]), 3));
   return g;
 }
 

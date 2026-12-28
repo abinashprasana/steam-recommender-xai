@@ -15,3 +15,16 @@ export async function get<T>(path: string, body?: unknown): Promise<T> {
   }
   return res.json() as Promise<T>;
 }
+
+const kept = new Map<string, Promise<unknown>>();
+
+/** GET something that does not change during a visit. A failure is not remembered. */
+export function once<T>(path: string): Promise<T> {
+  let p = kept.get(path) as Promise<T> | undefined;
+  if (!p) {
+    p = get<T>(path);
+    kept.set(path, p);
+    p.catch(() => kept.delete(path));
+  }
+  return p;
+}

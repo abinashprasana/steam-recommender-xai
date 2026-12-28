@@ -11,7 +11,7 @@
 [![Flask](https://img.shields.io/badge/API-Flask-000000?style=for-the-badge&logo=flask&logoColor=white)](https://flask.palletsprojects.com)
 [![TypeScript](https://img.shields.io/badge/UI-Vite%20%2B%20TypeScript-3178C6?style=for-the-badge&logo=typescript&logoColor=white)](https://vitejs.dev)
 [![Explanations](https://img.shields.io/badge/Explanations-95%25%20survive%20retraining-f0a868?style=for-the-badge)](.)
-[![Tests](https://img.shields.io/badge/Tests-105%20passing-2ea44f?style=for-the-badge)](.)
+[![Tests](https://img.shields.io/badge/Tests-104%20passing-2ea44f?style=for-the-badge)](.)
 [![Deployment](https://img.shields.io/badge/Deployment-Vercel-000000?style=for-the-badge&logo=vercel&logoColor=white)](https://steam-recommender-xai-eta.vercel.app/)
 
 <br/>
@@ -72,9 +72,9 @@ The whole catalogue is one 3D map in morning fog, one hexagon per game.
 | Beam | How strongly it supports a recommendation, from the model's own weight |
 | Place that rises | A recommended game |
 
-Put a beacon out and the map does the sum again: places sink, others rise, and one sentence says what changed. There are three ways in: your own games (`/`), a genre (`/new-player`) or a sample player (`/recommend`). `/evidence` shows how well it works, with every number read from `results.json`.
+Put a beacon out and the map does the sum again: places sink, others rise, and one sentence says what changed. There are three ways in: your own games (`/`), a genre (`/new-player`) or a sample player (`/recommend`). "I like this too" on a card lights that game as well, and a short scroll below the map explains how it works. `/evidence` shows how well it works, with every number read from `results.json`.
 
-The scene is three.js with everything repeated drawn in one call, about 25 draw calls in all. Fog is a halftone screen in the shader rather than a volume, so it is cheap: about 4 ms a frame on integrated graphics. It follows the reduced-motion setting, and a list mirrors the map for keyboards and screen readers.
+The scene is three.js with everything repeated drawn in one call, 28 draw calls in all. Fog is a halftone screen in the shader rather than a volume, so it is cheap. Shaders are built in the background, so the text and buttons answer while the map gets ready. Smoke, birds, boats and drifting cloud stop with the pause button and the reduced-motion setting, and a list mirrors the map for keyboards and screen readers.
 
 | Endpoint | Purpose |
 |:---|:---|
@@ -93,7 +93,7 @@ The scene is three.js with everything repeated drawn in one call, about 25 draw 
 
 |  | 🏆 Best NDCG@10 | 🔍 Explanations that survive retraining | ⚡ Recommend + explain | 🎮 Games | 👥 Players | ✅ Tests |
 |:---:|:---:|:---:|:---:|:---:|:---:|:---:|
-| **Value** | **0.1619** | **94.7% ±3.6%** | **7 ms** | **2,610** | **5,794** | **105** |
+| **Value** | **0.1619** | **94.7% ±3.6%** | **7 ms** | **2,610** | **5,794** | **104** |
 
 *EASE with a small popularity boost, random split. Popularity alone scores 0.1562. Response time is the median on a laptop.*
 
@@ -325,8 +325,9 @@ waypoint/
 ├── frontend/
 │   ├── src/world/              the 3D map: shaders, models, camera, fog
 │   ├── src/app/                pages: map, story, evidence
-│   ├── public/prints/          ten region prints, AI-generated for this project
-│   └── tests/                  wording, hexagon maths and colour contrast
+│   ├── public/prints/          twelve prints, AI-generated for this project
+│   ├── tests/                  wording, hexagon maths and colour contrast
+│   └── e2e/                    drives the running site in a real browser
 ├── static/                     map.json for the site, and generated figures
 └── tests/
 ```
@@ -382,6 +383,10 @@ python train.py --parity
 # tests
 python -m pytest tests/ -q
 npm --prefix frontend test
+
+# the whole site in a real browser, with python app.py running in another terminal
+npx --prefix frontend playwright install chromium
+npm --prefix frontend run e2e
 ```
 </details>
 
@@ -414,7 +419,7 @@ Explanations describe the model, not the player: they say which games drive a re
 
 ## 🖼️ Artwork and names
 
-The 3D models, shaders and map are drawn in code. The region prints were generated with an image model. Fonts are National Park and Atkinson Hyperlegible Next, both under the SIL Open Font License. Game names and cover images belong to their owners and load from Steam; set `STEAM_COVERS` to `false` in `frontend/src/app/map-page.ts` to use the prints instead. This project is not affiliated with Valve or Steam.
+The 3D models, shaders and map are drawn in code. The prints were generated with an image model. Fonts are National Park and Atkinson Hyperlegible Next, both under the SIL Open Font License. Game names and cover images belong to their owners and load from Steam; set `STEAM_COVERS` to `false` in `frontend/src/app/map-page.ts` to use the prints instead. This project is not affiliated with Valve or Steam.
 
 ---
 

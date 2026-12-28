@@ -15,29 +15,32 @@ const ROUTES: Record<string, Route> = {
   '/evidence': { title: 'How well it works · Waypoint', mount: host => import('./app/evidence').then(m => m.mountEvidence(host)) },
 };
 
+const LOST: Route = { title: 'Nothing here · Waypoint', mount: host => import('./app/lost').then(m => m.mountLost(host)) };
+
 const app = document.getElementById('app')!;
 const links = [...document.querySelectorAll<HTMLAnchorElement>('.nav__link')];
 let page: Page | null = null, turn = 0, shown = '';
 
 async function go(path: string) {
-  const mine = ++turn, at = path in ROUTES ? path : '/';
+  const mine = ++turn, at = path.replace(/(.)\/+$/, '$1'), route = Object.hasOwn(ROUTES, at) ? ROUTES[at] : LOST;
   page?.destroy();
   page = null;
   shown = at;
-  document.title = ROUTES[at].title;
-  document.body.dataset.page = at === '/evidence' ? 'evidence' : 'map';
-  links.forEach(a => a.toggleAttribute('data-here', at === '/evidence' ? a.pathname === at : a.pathname === '/'));
+  document.title = route.title;
+  links.forEach(a => a.toggleAttribute('data-here', a.pathname === (at === '/evidence' ? at : route === LOST ? '' : '/')));
   links.forEach(a => (a.hasAttribute('data-here') ? a.setAttribute('aria-current', 'page') : a.removeAttribute('aria-current')));
-  app.replaceChildren();
+  // Each page gets its own box. One that finishes loading after you have moved on writes into a box nobody sees.
+  const box = document.createElement('div');
+  app.replaceChildren(box);
   try {
-    const next = await ROUTES[at].mount(app);
+    const next = await route.mount(box);
     if (mine === turn) page = next; else next.destroy();
   } catch (err) {
     if (mine !== turn) return;
     const p = document.createElement('p');
     p.className = 'broken';
     p.textContent = `This page did not load. ${(err as Error).message}`;
-    app.replaceChildren(p);
+    box.replaceChildren(p);
   }
 }
 
@@ -50,6 +53,6 @@ document.addEventListener('click', e => {
   void go(a.pathname);
   app.focus({ preventScroll: true });
 });
-addEventListener('popstate', () => { if (location.pathname !== shown || shown === '/') void go(location.pathname); });
+addEventListener('popstate', () => { if (location.pathname !== shown || shown !== '/evidence') void go(location.pathname); });
 
 void go(location.pathname);

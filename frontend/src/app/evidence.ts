@@ -1,7 +1,7 @@
-import { get } from '../lib/api';
+import { once } from '../lib/api';
 import type { Page } from '../main';
 import { loadMap } from '../world/data';
-import { coverageMap } from './coverage';
+import { coverageMap, type Coverage } from './coverage';
 import { h } from './dom';
 
 type Pair = [number, number];
@@ -76,7 +76,8 @@ const section = (title: string, ...body: Array<Node | string>) =>
 const p = (...text: Array<Node | string>) => h('p', {}, ...text);
 
 export async function mountEvidence(host: HTMLElement): Promise<Page> {
-  const [r, map] = await Promise.all([get<Report>('/api/results'), loadMap()]);
+  host.replaceChildren(h('p', { class: 'broken', role: 'status' }, 'Loading the results…'));
+  const [r, map] = await Promise.all([once<Report>('/api/results'), loadMap()]);
   const rnd = r.random_split, tmp = r.temporal_split;
   const top = Math.max(...[rnd, tmp].flatMap(t => Object.values(t).map(m => m[N][0] + m[N][1]))) * 1.04;
   const rows = (t: typeof rnd): Row[] => ranked(t).map(([k, m]) =>
@@ -93,15 +94,16 @@ export async function mountEvidence(host: HTMLElement): Promise<Page> {
   const ex = r.explanations, flip = ex.flip_rates;
   const cold = r.temporal_by_history.players;
 
+  const maps: Coverage[] = [];
   const cover = (games: number[], title: string) => h('figure', {},
-    coverageMap(map, games, `Map with ${games.length} of ${map.ids.length} games coloured`),
+    (maps[maps.push(coverageMap(map, games, `Map with ${games.length} of ${map.ids.length} games coloured`)) - 1]).el,
     h('figcaption', {}, h('strong', {}, `${num(games.length)} games`), ` ${title}`));
 
   host.replaceChildren(h('article', { class: 'evidence' },
     h('header', { class: 'evidence__head' },
       h('div', {}, h('h1', {}, 'How well it works, and where it does not'),
         p(`Seven ways of recommending were scored on the same ${num(r.data.players)} players and ${num(r.data.games)} games. Each player had games they liked hidden from the model. The score is higher when those games come back near the top of the list.`)),
-      h('img', { src: '/prints/rpg.webp', alt: '', width: 640, height: 480 })),
+      h('img', { src: '/prints/survey.webp', alt: '', width: 960, height: 720 })),
 
     section('A little more accurate than a list of favourites',
       p(`On a random split Waypoint is ${says(vr)} of the most-liked list, by about ${pct(gain)}. Trained on the past and tested on what came later, it is ${says(vt)}. Similar games, a simpler method, scores the same. Waypoint is the one on this site because it reaches more of the map.`),
@@ -117,7 +119,7 @@ export async function mountEvidence(host: HTMLElement): Promise<Page> {
       p(`Finding less famous games is hard for everyone. Only ${pct(or.EASE.hit_rate, 1)} of players on the random split get one of their hidden games in the top ten this way, against ${pct(or.Popularity.hit_rate, 1)} for the list.`)),
 
     section('The same map, three ways',
-      p('Coloured tiles are games that reach at least one player’s top ten.'),
+      p('Coloured tiles are games that reach at least one player’s top ten. Point at one for its name, or press it to start there.'),
       h('div', { class: 'coverage coverage--three' }, cover(map.shown.popularity, 'from the most-liked list'),
         cover(map.shown.waypoint, 'from Waypoint'), cover(map.shown.waypoint_off_giants, 'from Waypoint, giants left out'))),
 
@@ -155,7 +157,7 @@ export async function mountEvidence(host: HTMLElement): Promise<Page> {
       p('Built on ', ...linked([['EASE', 'https://arxiv.org/abs/1905.03375'], ['ACCENT explanations', 'https://arxiv.org/abs/2105.05008'],
         ['calibrated recommendations', 'https://doi.org/10.1145/3240323.3240372'], ['BPR done properly', 'https://arxiv.org/abs/2409.14217']]), '.'),
       h('p', { class: 'after__more' }, h('a', { href: '/', 'data-route': true }, 'Back to the map')))));
-  return { destroy() {} };
+  return { destroy() { maps.forEach(m => m.destroy()); } };
 }
 
 /** Links joined as a sentence would join them. */

@@ -7,7 +7,8 @@
     "dev": "vite",
     "build": "tsc --noEmit && vite build",
     "preview": "vite preview",
-    "test": "vitest run"
+    "test": "vitest run",
+    "e2e": "node e2e/smoke.mjs"
   },
   "dependencies": {
     "@fontsource-variable/atkinson-hyperlegible-next": "^6.0.0",
@@ -16,6 +17,8 @@
   },
   "devDependencies": {
     "@types/three": "^0.188.0",
+    "axe-core": "^4.14.1",
+    "playwright": "^1.66.1",
     "typescript": "^5.7.2",
     "vite": "^6.0.5",
     "vitest": "^5.1.2"

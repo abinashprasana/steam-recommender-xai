@@ -1,12 +1,12 @@
 import { readFileSync } from 'node:fs';
 import { describe, expect, it } from 'vitest';
-import { change, price, reason } from '../src/app/words';
+import { change, reason } from '../src/app/words';
 import type { Rec } from '../src/app/types';
 import { cellAt, hexX, hexZ } from '../src/world/data';
 import { INK, rgb } from '../src/world/inks';
 
 const rec = (over: Partial<Rec>): Rec => ({
-  item_idx: 1, name: 'X', genres: [], price: null, steam_url: '', influences: [], counterfactual: null,
+  item_idx: 1, name: 'X', genres: [], steam_url: '', influences: [], counterfactual: null,
   history_share: 0.9, support: [], ...over });
 const game = (name: string, item_idx = 0) => ({ name, item_idx });
 
@@ -23,9 +23,6 @@ describe('reasons', () => {
     const after = [rec({ item_idx: 2, name: 'Two' }), rec({ item_idx: 3, name: 'Three' })];
     expect(change('Rust', false, before, after)).toBe('Without Rust, One sinks back and Three rises.');
     expect(change('Rust', false, before, before)).toContain('the same places stay');
-  });
-  it('shows a price only when there is one', () => {
-    expect([price(9.99), price(0), price('Free to Play'), price('Install Now'), price(null)]).toEqual(['$9.99', 'Free', 'Free', '', '']);
   });
 });
 

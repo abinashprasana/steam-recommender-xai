@@ -91,6 +91,9 @@ export const TILE_FRAG = /* glsl */ `
       float px = fwidth(edge);
       col = mix(col, uInk, (1.0 - smoothstep(px * 0.5, px * 1.6, edge)) * 0.34);
       col = mix(col, uSnow, min(vLift, 1.0) * 0.2);
+      // Cloud shadows crossing the land.
+      float cloud = noise(vWorld.xz * 0.045 - vec2(uTime * 0.09, uTime * 0.035));
+      col = mix(col, uInk, smoothstep(0.6, 0.64, cloud) * 0.13);
     } else {
       float side = dot(normalize(vNormal2), normalize(vec3(-0.7, 0.0, 0.7)));
       col = mix(col, uInk, side > 0.2 ? 0.2 : 0.42);
@@ -104,7 +107,8 @@ export const TILE_FRAG = /* glsl */ `
 export const SOLID_VERT = /* glsl */ `
   attribute vec3 color;
   attribute float aShow;
-  uniform float uOutline;
+  attribute vec4 aMove;     // 1 turns, 2 flutters; then the point it hangs from
+  uniform float uOutline, uTime;
   varying vec3 vWorld, vInk;
   varying float vUp;
   void main() {
@@ -112,7 +116,16 @@ export const SOLID_VERT = /* glsl */ `
     #ifdef SHOW
       show = aShow;
     #endif
-    vec4 w = modelMatrix * instanceMatrix * vec4(position * vec3(show), 1.0);
+    vec3 p = position;
+    #ifdef LIVE
+      float own = instanceMatrix[3][0] + instanceMatrix[3][2];
+      if (aMove.x > 1.5) p.z += sin(uTime * 4.0 + p.x * 7.0 + own) * 0.12 * (p.x - aMove.y) / 0.3;
+      else if (aMove.x > 0.5) {
+        float a = uTime * 0.9 + own, c = cos(a), s = sin(a);
+        p.xy = mat2(c, s, -s, c) * (p.xy - aMove.yz) + aMove.yz;
+      }
+    #endif
+    vec4 w = modelMatrix * instanceMatrix * vec4(p * vec3(show), 1.0);
     vec3 n = normalize(mat3(modelMatrix * instanceMatrix) * normal);
     w.xyz += n * uOutline * step(0.02, show);
     vWorld = w.xyz; vInk = color; vUp = position.y;
@@ -139,7 +152,11 @@ export const SOLID_FRAG = /* glsl */ `
     #endif
     if (light < 0.42) col = mix(col, uInk, 0.14);
     if (light < 0.12) col = mix(col, uInk, 0.2 + 0.42 * hatch(1.0));
-    gl_FragColor = vec4(printFog(col, vWorld), 1.0);
+    #ifdef CLEAR
+      gl_FragColor = vec4(col, 1.0);
+    #else
+      gl_FragColor = vec4(printFog(col, vWorld), 1.0);
+    #endif
   }
 `;
 
@@ -251,4 +268,61 @@ export const FLAME_FRAG = /* glsl */ `
     col = mix(uSun, col, smoothstep(-aa, aa, inner));
     gl_FragColor = vec4(col, 1.0);
   }
+`;
+
+/* ---------------------------------------------------------------- smoke */
+
+export const SMOKE_VERT = /* glsl */ `
+  attribute vec4 aPuff;     // x, y, z, place in the column
+  attribute float aLevel;   // 1 burning, 2 just smouldering
+  uniform float uTime;
+  varying vec2 vUv;
+  varying float vAge, vLevel;
+  void main() {
+    float seed = fract(aPuff.x * 0.31 + aPuff.z * 0.17);
+    float age = fract(uTime * 0.16 + aPuff.w + seed);
+    vec3 p = aPuff.xyz + vec3(age * age * 4.5 + sin(age * 6.0 + seed * 9.0) * 0.25, 1.6 + age * 6.0, -age * 0.8);
+    vec4 m = viewMatrix * vec4(p, 1.0);
+    m.xy += position.xy * (0.7 + age * 1.9);
+    vUv = uv; vAge = age; vLevel = aLevel;
+    gl_Position = projectionMatrix * m;
+  }
+`;
+
+export const SMOKE_FRAG = /* glsl */ `
+  ${FOG}
+  varying vec2 vUv;
+  varying float vAge, vLevel;
+  void main() {
+    if (vLevel < 0.05) discard;
+    float r = length(vUv - 0.5) * 2.0;
+    float body = 1.0 - smoothstep(0.55, 1.0, r);
+    float thick = body * sin(min(vAge * 5.0, 1.0) * 1.57) * (1.0 - vAge) * (vLevel > 1.5 ? 0.95 : 0.42);
+    if (dots(thick) < 0.5) discard;
+    gl_FragColor = vec4(vLevel > 1.5 ? mix(uInk, uSnow, 0.35) : mix(uInk, uSnow, 0.72), 1.0);
+  }
+`;
+
+/* ---------------------------------------------------------------- birds */
+
+export const BIRD_VERT = /* glsl */ `
+  attribute vec4 aBird;     // phase, radius, height, pace
+  uniform float uTime;
+  uniform vec3 uFlock;
+  void main() {
+    float a = aBird.x + uTime * aBird.w;
+    vec3 at = uFlock + vec3(cos(a) * aBird.y, aBird.z + sin(uTime * 0.5 + aBird.x) * 0.8, sin(a) * aBird.y * 0.7);
+    // Flap in bursts, then glide.
+    float beat = sin(uTime * 9.0 + aBird.x * 5.0) * smoothstep(-0.2, 0.5, sin(uTime * 0.7 + aBird.x * 3.0));
+    vec3 p = position;
+    p.y += abs(p.x) * (0.25 + beat * 0.65);
+    float h = -a - 1.5708;
+    p.xz = mat2(cos(h), sin(h), -sin(h), cos(h)) * p.xz;
+    gl_Position = projectionMatrix * viewMatrix * vec4(at + p, 1.0);
+  }
+`;
+
+export const BIRD_FRAG = /* glsl */ `
+  uniform vec3 uInk;
+  void main() { gl_FragColor = vec4(uInk, 1.0); }
 `;

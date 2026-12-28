@@ -2,7 +2,6 @@ export interface Pick { item_idx: number; name: string }
 
 export interface Rec extends Pick {
   genres: string[];
-  price: number | string | null;
   steam_url: string;
   influences: Array<Pick & { rank_delta: number; score_delta: number }>;
   counterfactual: { removed: Pick[]; replacement: Pick } | null;

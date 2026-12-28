@@ -22,6 +22,8 @@ button { cursor: pointer; }
 
 .skip { position: absolute; z-index: 20; left: 12px; top: -60px; padding: 8px 12px; background: var(--ink); color: var(--snow); }
 .skip:focus { top: 12px; }
+/* Hold the first screen, so the footer never shows up early and jumps. */
+#app { min-height: 100svh; }
 #app:focus { outline: none; }
 .broken { padding: 140px var(--edge) 80px; }
 
@@ -142,9 +144,19 @@ button { cursor: pointer; }
 .card__name { font-size: 18px; padding: 10px 12px 0; }
 .card__body { font-size: 15px; line-height: 1.4; padding: 4px 12px 0; }
 .card__without { font-size: 14px; color: var(--slate); padding-top: 3px; }
-.card__foot { display: flex; justify-content: space-between; gap: 8px; font-size: 14px; font-weight: 600; padding: 8px 12px 10px; }
+.card__foot { display: flex; align-items: center; justify-content: space-between; gap: 8px; font-size: 14px; font-weight: 600; padding: 8px 12px 10px; }
 .card__foot a { margin: -5px 0; padding: 5px 0; }
 @keyframes rise { from { opacity: 0; transform: translateY(26px); } }
+
+/* The two things to do with a card: find it, or make it your own. */
+.card__top { position: relative; }
+.card__find { position: absolute; right: 6px; top: 6px; display: grid; place-items: center; width: 34px; height: 34px; padding: 0; border: 2px solid var(--ink); border-radius: var(--r); background: var(--snow); }
+.card__find svg { width: 20px; }
+.card__like { display: flex; align-items: center; gap: 6px; padding: 0 9px; min-height: 34px; border: 2px solid var(--ink); border-radius: var(--r); background: var(--snow); font-weight: 600; font-size: 14px; }
+.card__like svg { width: 17px; }
+.card__find:hover, .card__like:hover { background: var(--sun); }
+.chip--dark { background: var(--ink); color: var(--snow); }
+.chip--dark:hover { color: var(--ink); }
 
 /* --------------------------------------------------------------- the story */
 
@@ -152,6 +164,7 @@ button { cursor: pointer; }
 .step { min-height: 100svh; display: flex; align-items: center; padding: 0 var(--edge); }
 .step__panel { width: 400px; padding: 24px 26px 26px; background: var(--snow); border: 2px solid var(--ink); border-radius: var(--r); display: grid; gap: 12px; pointer-events: auto; }
 .step__panel h2 { font-size: 32px; }
+.step__panel .btn { justify-self: start; }
 .step__fact:empty { display: none; }
 .step__fact { padding-top: 12px; border-top: 2px solid var(--ink); font-weight: 600; }
 .after { position: relative; z-index: 3; background: var(--mist); border-top: 2px solid var(--ink); padding: clamp(48px, 7vw, 96px) var(--edge); }
@@ -161,7 +174,18 @@ button { cursor: pointer; }
 .coverage { display: grid; grid-template-columns: 1fr 1fr; gap: clamp(20px, 4vw, 64px); margin-top: 32px; }
 .coverage--three { grid-template-columns: repeat(3, 1fr); gap: 28px; margin-top: 20px; }
 figure { margin: 0; }
+.coverage__box { position: relative; }
 .coverage__map { display: block; width: 100%; }
+.coverage figcaption { transition: opacity .5s .5s; }
+.coverage[data-waiting] figcaption { opacity: 0; }
+.guess { margin-top: 26px; max-width: 760px; padding: 20px 22px; background: var(--snow); border: 2px solid var(--ink); border-radius: var(--r); }
+.guess label { font-weight: 600; font-size: 19px; }
+.guess__row { display: flex; align-items: center; gap: 16px; margin-top: 12px; }
+.guess__row input { flex: 1; min-width: 0; height: 28px; accent-color: var(--signal-dark); }
+.guess__n { min-width: 3.2em; font: 700 24px/1 var(--head); text-align: right; font-variant-numeric: tabular-nums; }
+.guess__verdict { font: 700 24px/1.2 var(--head); }
+.guess__verdict:not(:empty) { margin-top: 14px; }
+.guess[data-done] .guess__row { display: none; }
 .coverage figcaption { margin-top: 12px; font-size: 18px; }
 .coverage figcaption strong { font: 700 24px/1.1 var(--head); }
 .coverage figcaption span { display: block; font-size: 16px; color: var(--slate); }
@@ -228,7 +252,9 @@ td small { color: var(--slate); }
   .shelf__tools { margin-left: 0; }
   .cards { grid-template-columns: 1fr; }
   .card { grid-template: auto 1fr auto / 138px minmax(0, 1fr); }
-  .card__cover { grid-row: 1 / -1; height: 100%; aspect-ratio: auto; border: 0; border-right: 2px solid var(--ink); }
+  .card__top { grid-row: 1 / -1; border-right: 2px solid var(--ink); }
+  .card__cover { height: 100%; aspect-ratio: auto; border: 0; }
+  .card__find { right: auto; left: 6px; }
   .card:hover { transform: none; }
   .map-label--region { font-size: 15px; }
   .map-label--giant { display: none; }
@@ -239,6 +265,37 @@ td small { color: var(--slate); }
   .evidence { padding-top: 84px; }
   .chart { padding: 14px; }
   .dots__row, .bars__row { grid-template-columns: 116px minmax(0, 1fr) 46px; gap: 10px; }
+}
+/* A phone on its side: map on the left, everything else beside it. */
+@media (max-width: 899px) and (orientation: landscape) and (max-height: 500px) {
+  .journey { display: grid; grid-template-columns: 1fr 1fr; }
+  .world { grid-area: 1 / 1 / span 2; height: 100svh; align-self: start; border-bottom: 0; border-right: 2px solid var(--ink); }
+  .stage, .story { grid-column: 2; min-width: 0; }
+  .desk { padding-top: 18px; }
+  .intro__title { font-size: 24px; }
+  .step { min-height: 100svh; align-items: center; padding-top: 0; }
+}
+/* Short laptop screens: keep the whole answer in view. */
+@media (min-width: 900px) and (max-height: 860px) {
+  .desk { padding-top: 72px; gap: 12px; }
+  .intro__title { font-size: 34px; }
+  [data-started] .intro__title { font-size: 21px; }
+  .card__cover { aspect-ratio: 460 / 150; }
+  .card__name { font-size: 16px; padding-top: 7px; }
+  .card__body, .card__without { font-size: 13.5px; line-height: 1.32; }
+  .card__foot { padding: 6px 12px 8px; }
+  .shelf { padding-bottom: 12px; }
+  .shelf__head { margin-bottom: 7px; }
+  .shelf__title { font-size: 22px; }
+}
+/* Desks and televisions: the same page, read from further away. */
+@media (min-width: 1900px) {
+  .nav, .desk > *, .shelf > *, .step__panel, .after, .evidence, .foot, .world__tools, .legend { zoom: 1.3; }
+  .stage { grid-template-columns: 560px minmax(0, 1fr); }
+  .world::after { width: 760px; }
+  .map-label--region { font-size: 26px; }
+  .map-label--giant { font-size: 17px; }
+  .map-label--place, .map-label--beacon { font-size: 18px; }
 }
 @media (prefers-reduced-motion: reduce) {
   *, *::before, *::after { animation: none !important; transition: none !important; scroll-behavior: auto !important; }

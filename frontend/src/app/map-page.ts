@@ -1,12 +1,12 @@
 import type { Page } from '../main';
 import { loadMap, type MapData } from '../world/data';
-import type { View, World } from '../world/world';
+import type { Options, View, World } from '../world/world';
 import { h, list } from './dom';
 import { icon, key } from './icons';
 import { bestOf, library, players, recommend, type Region } from './net';
 import { mountStory } from './story';
 import type { Answer, Rec } from './types';
-import { change, price, reason } from './words';
+import { change, reason } from './words';
 
 const reducedMotion = () => matchMedia('(prefers-reduced-motion: reduce)').matches;
 
@@ -19,7 +19,23 @@ const COVER = (id: string) => `https://cdn.cloudflare.steamstatic.com/steam/apps
 const STEAM_COVERS = true;
 // Portal 2, Terraria, Counter-Strike: GO, Civilization V, Rocket League, Undertale, Fallout: New Vegas, PAYDAY 2
 const STARTERS = ['620', '105600', '730', '8930', '252950', '391540', '22380', '218620'];
+/** Three games from different corners of the map, drawn from the better-known ones. */
+function threeAtRandom(map: MapData): number[] {
+  const pool = map.giants.concat(map.likes.flatMap((n, i) => (n >= 40 && n < 100 ? [i] : [])));
+  const out: number[] = [], seen = new Set<number>();
+  while (out.length < 3) {
+    const i = pool[Math.floor(Math.random() * pool.length)];
+    if (seen.has(map.region[i])) continue;
+    seen.add(map.region[i]);
+    out.push(i);
+  }
+  return out;
+}
+
 const FIRST = 5, MORE = 10, MAX = 20;
+
+/** The one map, kept between pages. */
+let shared: { world: World; canvas: HTMLCanvasElement; labels: HTMLElement } | null = null;
 
 export const slug = (region: string) => region.toLowerCase().replace(/\W+/g, '-');
 
@@ -33,12 +49,13 @@ export async function mountMapPage(host: HTMLElement, way: Way): Promise<Page> {
   let answer: Answer | null = null, best: Region[] = [], showing = FIRST, asked = 0, withGiants = false;
   let telling = false;                                  // the story has the map
 
+  const out = () => [...picks].filter(([, on]) => !on).map(([k]) => k);
   const lit = () => [...picks].filter(([, on]) => on).map(([k]) => k);
 
   /* ----------------------------------------------------------- the page */
 
-  const canvas = h('canvas', { class: 'world__canvas', 'aria-hidden': 'true' });
-  const labels = h('div', { class: 'world__labels', 'aria-hidden': 'true' });
+  const canvas = shared?.canvas ?? h('canvas', { class: 'world__canvas', 'aria-hidden': 'true' });
+  const labels = shared?.labels ?? h('div', { class: 'world__labels', 'aria-hidden': 'true' });
   const tip = h('div', { class: 'world__tip', 'aria-hidden': 'true' });
   const status = h('p', { class: 'said', 'aria-live': 'polite', 'aria-atomic': 'true' });
   const starters = h('div', { class: 'starters' });
@@ -119,6 +136,21 @@ export async function mountMapPage(host: HTMLElement, way: Way): Promise<Page> {
     (left[Math.min(at, left.length - 1)] ?? search).focus();
   }
 
+  /** Take a recommendation up as a beacon of your own. */
+  function adopt(item: number) {
+    if (way !== 'region') { toggle(item); return; }
+    const a = h('a', { href: `/?games=${map.ids[item]}`, 'data-route': true });
+    host.append(a);
+    a.click();
+  }
+
+  function visit(item: number) {
+    world?.visit(item);
+    framed = '-';
+    if (!wide.matches) return;
+    scrollTo({ top: 0 });
+  }
+
   async function ask(switched: number | null) {
     remember();
     drawBeacons();
@@ -130,7 +162,7 @@ export async function mountMapPage(host: HTMLElement, way: Way): Promise<Page> {
       return;
     }
     // The flame should catch at once, not after the network.
-    if (!telling) world?.show({ lit: on, places: places().map(p => ({ ...p, support: p.support.filter(s => on.includes(s.item_idx)) })) });
+    if (!telling) world?.show({ lit: on, out: out(), places: places().map(p => ({ ...p, support: p.support.filter(s => on.includes(s.item_idx)) })) });
     try {
       const off = [...picks.keys()].filter(k => !picks.get(k));
       const next = await recommend(on, [...off, ...known], showing, withGiants);
@@ -204,20 +236,23 @@ export async function mountMapPage(host: HTMLElement, way: Way): Promise<Page> {
     if (held) beacons.querySelector<HTMLElement>(`[data-item="${held}"] .beacon__switch`)?.focus();
   }
 
-  function card(item: number, name: string, i: number, body: Node[], cost: string, url: string): HTMLElement {
+  function card(item: number, name: string, i: number, body: Node[], url: string): HTMLElement {
     const region = map.regions[map.region[item]], steam = STEAM_COVERS && !map.no_cover.includes(item);
     const own = region === 'Other' ? 'adventure' : slug(region);
     return h('li', { class: 'card', style: `--i:${i}`, 'data-item': item, ...point(item) },
-      h('img', { class: 'card__cover', src: steam ? COVER(map.ids[item]) : `/prints/${own}.webp`, alt: '', width: 460, height: 215, decoding: 'async' }),
+      h('div', { class: 'card__top' },
+        h('img', { class: 'card__cover', src: steam ? COVER(map.ids[item]) : `/prints/${own}.webp`, alt: '', width: 460, height: 215, decoding: 'async' }),
+        h('button', { class: 'card__find', type: 'button', 'aria-label': `Find ${name} on the map`, title: 'Find on the map', onclick: () => visit(item) }, icon.find())),
       h('h3', { class: 'card__name' }, name), h('div', { class: 'card__body' }, ...body),
-      h('p', { class: 'card__foot' }, h('span', {}, cost),
-        h('a', { href: url, target: '_blank', rel: 'noopener', 'aria-label': `${name} on Steam` }, 'See on Steam')));
+      h('div', { class: 'card__foot' },
+        h('button', { class: 'card__like', type: 'button', 'aria-label': `I like this too: ${name}`, onclick: () => adopt(item) }, icon.flame(), 'I like this too'),
+        h('a', { href: url, target: '_blank', rel: 'noopener', 'aria-label': `Steam page for ${name}` }, 'Steam')));
   }
 
   function recCard(r: Rec, i: number) {
     const why = reason(r);
     return card(r.item_idx, r.name, i, [h('p', {}, why.text),
-      ...(why.without ? [h('p', { class: 'card__without' }, `Otherwise: ${why.without}`)] : [])], price(r.price), r.steam_url);
+      ...(why.without ? [h('p', { class: 'card__without' }, `Otherwise: ${why.without}`)] : [])], r.steam_url);
   }
 
   let settle = 0;
@@ -226,7 +261,7 @@ export async function mountMapPage(host: HTMLElement, way: Way): Promise<Page> {
   let framed = '';
   function draw() {
     const shown = way === 'region' ? best.slice(0, showing).map((g, i) => card(g.item_idx, g.name, i,
-      [h('p', {}, `${g.sentiment || 'Few'} reviews on Steam.`)], price(g.price), `https://store.steampowered.com/app/${map.ids[g.item_idx]}/`))
+      [h('p', {}, `${g.sentiment || 'Few'} reviews when the data was collected.`)], `https://store.steampowered.com/app/${map.ids[g.item_idx]}/`))
       : (answer?.recommendations ?? []).map(recCard);
     shelf.hidden = !shown.length;
     legend.hidden = !!shown.length;
@@ -245,7 +280,7 @@ export async function mountMapPage(host: HTMLElement, way: Way): Promise<Page> {
   function aim() {
     place();
     const p = places(), on = lit();
-    world?.show({ lit: on, places: p });
+    world?.show({ lit: on, out: out(), places: p });
     const all = [...on, ...p.map(q => q.item)], now = all.join();
     if (now !== framed) { if (all.length) world?.frameItems(all); else world?.frameAll(); }
     framed = now;
@@ -311,11 +346,13 @@ export async function mountMapPage(host: HTMLElement, way: Way): Promise<Page> {
   }
 
   map = await loadMap();
+  if (!host.isConnected) return { destroy() {} };
   const query = new URLSearchParams(location.search);
   if (way === 'games') {
     const byId = new Map(map.ids.map((id, i) => [id, i]));
     starters.replaceChildren(h('p', { class: 'starters__label' }, 'Or start with one of these'),
-      ...STARTERS.flatMap(id => { const i = byId.get(id); return i === undefined ? [] : [h('button', { class: 'chip', type: 'button', onclick: () => toggle(i) }, map.names[i])]; }));
+      ...STARTERS.flatMap(id => { const i = byId.get(id); return i === undefined ? [] : [h('button', { class: 'chip', type: 'button', onclick: () => toggle(i) }, map.names[i])]; }),
+      h('button', { class: 'chip chip--dark', type: 'button', onclick: () => { threeAtRandom(map).forEach(i => picks.set(i, true)); void ask(null); } }, 'Light three for me'));
     for (const part of (query.get('games') ?? '').split('.').slice(0, MAX)) {
       const i = byId.get(part.replace('-', ''));
       if (i !== undefined) picks.set(i, !part.endsWith('-'));
@@ -342,25 +379,26 @@ export async function mountMapPage(host: HTMLElement, way: Way): Promise<Page> {
   // The words are usable before the scene arrives.
   drawBeacons();
   const story = way === 'games' ? mountStory(journey, host, map, {
-    tell(view, panel) {
-      telling = true;
+    tell(view, panel, shot) {
+      telling = legend.hidden = true;
       place(panel);
       world?.show(view);
       const all = [...view.lit, ...view.places.map(p => p.item)];
       if (all.length) world?.frameItems(all); else world?.frameAll();
+      world?.angle(shot.yaw, shot.tilt);
     },
-    stop() { if (!telling) return; telling = false; framed = '-'; aim(); },
+    stop() { if (!telling) return; telling = false; framed = '-'; world?.angle(0, 0.86); draw(); },
   }) : null;
 
   const destroy = () => {
     ended = true;
     removeEventListener('resize', onResize);
     story?.destroy();
-    world?.destroy();
+    world?.rest();
   };
   const { World: Engine } = await import('../world/world');
-  if (ended) return { destroy() {} };
-  const options: ConstructorParameters<typeof Engine>[2] = {
+  if (!host.isConnected) { story?.destroy(); return { destroy() {} }; }
+  const options: Options = {
     labels, still: reducedMotion(), onPick: toggle,
     onTurn: yaw => { compass.style.transform = `rotate(${yaw}rad)`; },
     onHover: (i, x, y) => {
@@ -371,7 +409,12 @@ export async function mountMapPage(host: HTMLElement, way: Way): Promise<Page> {
       tip.style.transform = `translate(${Math.min(x - box.left + 14, box.width - tip.offsetWidth - 8)}px, ${y - box.top + 18}px)`;
     },
   };
-  try { world = new Engine(canvas, map, options); }
+  const first = !shared;
+  try {
+    shared ??= { world: new Engine(canvas, map, options), canvas, labels };
+    world = shared.world;
+    world.bind(options);
+  }
   catch {
     // No WebGL. Everything but the picture still works.
     desk.append(h('p', { class: 'flat' }, 'This browser cannot draw the 3D map. The recommendations and reasons below are the same.'));
@@ -379,11 +422,12 @@ export async function mountMapPage(host: HTMLElement, way: Way): Promise<Page> {
   function resized() { place(); if (!telling) { framed = '-'; aim(); } }
   addEventListener('resize', onResize);
   place();
-  world?.frameAll(true);
-  journey.setAttribute('data-ready', '');
+  if (first) world?.arrive(); else world?.frameAll();
   if (way === 'player' && query.get('player')) void loadPlayer(query.get('player')!);
   else if (picks.size || regions.size) void ask(null);
   story?.ready();
-  Object.assign(window, { __world: world });
+  await world?.ready;
+  journey.setAttribute('data-ready', '');
+  if (import.meta.env.MODE !== 'production' || location.hostname === 'localhost') Object.assign(window, { __world: world });
   return { destroy };
 }

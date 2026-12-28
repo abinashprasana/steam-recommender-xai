@@ -4,21 +4,22 @@ import {
   PerspectiveCamera, Plane, PlaneGeometry, Quaternion, RedFormat, Raycaster, Scene, ShaderMaterial, UnsignedByteType,
   Vector2, Vector3, Vector4, WebGLRenderer,
 } from 'three';
-import { cellAt, hexX, hexZ, landHeight, peakHeight, type MapData } from './data';
-import { FIRE, beacon, mountain, pin, props, smoothNormals } from './geometry';
+import { Cells, cellAt, hexX, hexZ, landHeight, peakHeight, type MapData } from './data';
+import { FIRE, beacon, bird, boat, mountain, pin, props, smoothNormals } from './geometry';
 import * as G from './glsl';
 import { INK, LAND, rgb } from './inks';
 
 /** What the map should show. The world works out how to get there. */
 export interface View {
-  lit: number[];                                                    // beacons, by item_idx
+  lit: number[];                                                    // burning beacons, by item_idx
+  out?: number[];                                                   // beacons that are there but put out
   places: Array<{ item: number; support: Array<{ item_idx: number; weight: number }> }>;
   focus?: number | null;                                            // a place or beacon to pick out
 }
 
 export interface Label { key: string; kind: 'region' | 'giant' | 'beacon' | 'place'; text: string; item: number }
 
-interface Options {
+export interface Options {
   onHover(item: number | null, x: number, y: number): void;
   onPick(item: number): void;
   labels: HTMLElement;
@@ -26,7 +27,7 @@ interface Options {
   still: boolean;                                                   // reduced motion
 }
 
-const MAX_BEACONS = 50, MAX_PLACES = 24, MAX_BEAMS = 160;
+const MAX_BEACONS = 50, MAX_PLACES = 24, MAX_BEAMS = 160, PUFFS = 6, BIRDS = 9, BOATS = 3;
 const CLEAR = 6.5;                                                  // how wide a beam parts the fog
 
 ColorManagement.enabled = false;                                    // inks are used exactly as specified
@@ -37,7 +38,7 @@ const ease = (t: number) => 1 - Math.pow(1 - t, 3);
 /** Critically damped follow: smooth from any starting speed, never overshoots. */
 class Glide {
   v = 0;
-  constructor(public x: number, public to = x, private time = 0.45) {}
+  constructor(public x: number, public to = x, public time = 0.45) {}
   step(dt: number): boolean {
     const w = 2 / this.time, k = Math.exp(-w * dt), d = this.x - this.to, t = (this.v + w * d) * dt;
     this.x = this.to + (d + t) * k;
@@ -50,6 +51,7 @@ class Glide {
 /** A value that runs from 0 to 1 and back at a steady rate, reversible at any moment. */
 interface Fade { now: number; to: number; wait: number }
 
+/** One per visit: browsers allow only a few WebGL contexts, and rebuilding the scene would break the flow. */
 export class World {
   private renderer: WebGLRenderer;
   private scene = new Scene();
@@ -60,39 +62,55 @@ export class World {
   private stands!: InstancedMesh;
   private pins!: InstancedMesh[];
   private flames!: InstancedBufferAttribute;
+  private fire!: Mesh;
+  private puffs!: InstancedBufferAttribute;
+  private puffLevel!: InstancedBufferAttribute;
+  private smoke!: Mesh;
+  private boats!: InstancedMesh[];
+  private course: Array<[number, number]> = [];
   private beamFrom!: InstancedBufferAttribute;
   private beamTo!: InstancedBufferAttribute;
   private beamLook!: InstancedBufferAttribute;
   private beams!: Mesh;
   private vis: { data: Uint8Array; w: number; h: number; tex: DataTexture };
   private bounds = new Vector4();
-  private at = new Map<string, number>();
+  private at: Cells;
   private x: Float32Array; private z: Float32Array; private h: Float32Array;
   private giants: Set<number>;
 
-  private beaconFade = new Map<number, Fade>();
+  private beaconFade = new Map<number, Fade>();                     // the stand
+  private fireFade = new Map<number, Fade>();                       // the flame on it
   private placeFade = new Map<number, Fade>();
   private beamFade = new Map<string, Fade & { from: number; to_: number; weight: number }>();
   private focus: number | null = null;
 
   private look = { x: new Glide(0), z: new Glide(0), dist: new Glide(150), yaw: new Glide(0), tilt: new Glide(0.86) };
+  private flock = { x: new Glide(0, 0, 3.5), z: new Glide(0, 0, 3.5) };
+  private lantern = { x: new Glide(0, 0, 0.14), z: new Glide(0, 0, 0.14), on: new Glide(0, 0, 0.3) };
+  private haze = new Glide(1);
+  private hovered: number | null = null;
+  private raised = new Map<number, number>();                       // hover lift, by tile
+  private ripples: Array<{ item: number; age: number }> = [];
+  private lifted = new Set<number>();
+  /** Settles once the shaders are built. Until then nothing is drawn and the page stays free. */
+  readonly ready: Promise<void>;
+  private built = false;
   private raf = 0; private last = 0; private clock = 0; private busyUntil = 0;
   private lean = new Quaternion(); private side = new Vector3(1, 0, 0);
   private visible = true; private ambient = true; private dirty = true;
-  private labelEls = new Map<string, { el: HTMLElement; label: Label }>();
+  private labelEls = new Map<string, { el: HTMLElement; label: Label; w: number; h: number }>();
   private W = 1; private H = 1;
-  private cleanup: Array<() => void> = [];
   /** The part of the canvas nothing covers, as shares of its size. */
   private free = { x: 0, y: 0, w: 1, h: 1 };
 
   constructor(private canvas: HTMLCanvasElement, private map: MapData, private opt: Options) {
     const n = map.ids.length;
+    this.at = new Cells(map);
     this.x = new Float32Array(n); this.z = new Float32Array(n); this.h = new Float32Array(n);
     this.giants = new Set(map.giants);
     for (let i = 0; i < n; i++) {
       this.x[i] = hexX(map.q[i], map.r[i]); this.z[i] = hexZ(map.r[i]);
       this.h[i] = this.giants.has(i) ? 1.6 : landHeight(map.likes[i]);
-      this.at.set(`${map.q[i]},${map.r[i]}`, i);
     }
     const pad = 16;
     const x0 = Math.min(...this.x) - pad, z0 = Math.min(...this.z) - pad;
@@ -112,6 +130,7 @@ export class World {
       uVis: { value: tex }, uMap: { value: this.bounds }, uTime: { value: 0 }, uDot: { value: 6 }, uFog: { value: 1 },
       uSnow: { value: vec(INK.snow) }, uInk: { value: vec(INK.ink) }, uMist: { value: vec(INK.mist) },
       uSun: { value: vec(INK.sun) }, uSignal: { value: vec(INK.signal) },
+      uFlock: { value: new Vector3() },
       uShore: { value: this.shore() }, uView: { value: new Vector2(1, 1) },
     };
     this.buildSea();
@@ -119,10 +138,14 @@ export class World {
     this.buildMountains();
     this.buildProps();
     this.buildActors();
+    this.buildLife();
     this.buildLabels();
     this.listen();
     this.resize();
     this.frameAll(true);
+    this.aim();
+    this.ready = this.renderer.compileAsync(this.scene, this.camera).catch(() => {}).then(() => { this.built = true; this.wake(); });
+    void document.fonts?.ready.then(() => { this.labelEls.forEach(l => { l.w = 0; }); this.wake(); });
     this.wake();
   }
 
@@ -149,7 +172,7 @@ export class World {
     const { x: x0, y: z0, z: W, w: H } = this.bounds;
     for (let j = 0; j < h; j++) for (let i = 0; i < w; i++) {
       const [q, r] = cellAt(x0 + (i + 0.5) / w * W, z0 + (j + 0.5) / h * H);
-      if (this.at.has(`${q},${r}`)) far[j * w + i] = 0;
+      if (this.at.get(q, r) !== undefined) far[j * w + i] = 0;
     }
     const sx = W / w, sz = H / h, sd = Math.hypot(sx, sz);
     const relax = (i: number, j: number, di: number, dj: number, c: number) => {
@@ -163,6 +186,7 @@ export class World {
       relax(i, j, 1, 0, sx); relax(i, j, 0, 1, sz); relax(i, j, 1, 1, sd); relax(i, j, -1, 1, sd);
     }
     // The land is made of hexagons but a drawn shore is not: soften the steps.
+    this.course = this.sail(far, w, h);
     let soft = far;
     for (let pass = 0; pass < 4; pass++) {
       const next = new Float32Array(soft);
@@ -179,6 +203,26 @@ export class World {
     tex.magFilter = tex.minFilter = LinearFilter;
     tex.needsUpdate = true;
     return tex;
+  }
+
+  /** A closed course for the boats, a steady distance off the coast. */
+  private sail(far: Float32Array, w: number, h: number): Array<[number, number]> {
+    const { x: x0, y: z0, z: W, w: H } = this.bounds;
+    const cx = x0 + W / 2, cz = z0 + H / 2, n = 96;
+    const reach = Array.from({ length: n }, (_, i) => {
+      const a = i / n * Math.PI * 2;
+      for (let r = Math.max(W, H); r > 10; r -= 0.5) {
+        const px = Math.floor((cx + Math.cos(a) * r - x0) / W * w), pz = Math.floor((cz + Math.sin(a) * r - z0) / H * h);
+        if (px >= 0 && pz >= 0 && px < w && pz < h && far[pz * w + px] < 5.5) return r + 1.5;
+      }
+      return 60;
+    });
+    // Round off bays a boat would not turn into.
+    const smooth = reach.map((_, i) => Math.max(...[-3, -2, -1, 0, 1, 2, 3].map(k => reach[(i + k + n) % n])));
+    return smooth.map((_, i) => {
+      const r = [-4, -3, -2, -1, 0, 1, 2, 3, 4].reduce((s, k) => s + smooth[(i + k + n) % n], 0) / 9, a = i / n * Math.PI * 2;
+      return [cx + Math.cos(a) * r, cz + Math.sin(a) * r];
+    });
   }
 
   private buildSea() {
@@ -234,7 +278,7 @@ export class World {
     const m = new Matrix4(), turn = new Quaternion(), up = new Vector3(0, 1, 0);
     props().forEach((g, region) => {
       if (!by[region].length) return;
-      const [mesh] = this.solid(g, by[region].length, 0);
+      const [mesh] = this.solid(g, by[region].length, 0, { LIVE: '' });
       by[region].forEach((item, i) => {
         const r = ((item * 7919) % 97) / 97;
         turn.setFromAxisAngle(up, (r - 0.5) * 1.3);
@@ -260,9 +304,18 @@ export class World {
     flame.index = quad.index; flame.setAttribute('position', quad.attributes.position); flame.setAttribute('uv', quad.attributes.uv);
     this.flames = new InstancedBufferAttribute(new Float32Array(MAX_BEACONS * 4), 4).setUsage(DynamicDrawUsage);
     flame.setAttribute('aFlame', this.flames);
-    const fire = new Mesh(flame, this.material(G.FLAME_VERT, G.FLAME_FRAG));
-    fire.frustumCulled = false; fire.renderOrder = 3;
-    this.scene.add(fire);
+    this.fire = new Mesh(flame, this.material(G.FLAME_VERT, G.FLAME_FRAG));
+    this.fire.frustumCulled = false; this.fire.renderOrder = 3;
+    this.scene.add(this.fire);
+
+    const puff = new InstancedBufferGeometry();
+    puff.index = quad.index; puff.setAttribute('position', quad.attributes.position); puff.setAttribute('uv', quad.attributes.uv);
+    this.puffs = new InstancedBufferAttribute(new Float32Array(MAX_BEACONS * PUFFS * 4), 4).setUsage(DynamicDrawUsage);
+    this.puffLevel = new InstancedBufferAttribute(new Float32Array(MAX_BEACONS * PUFFS), 1).setUsage(DynamicDrawUsage);
+    puff.setAttribute('aPuff', this.puffs); puff.setAttribute('aLevel', this.puffLevel);
+    this.smoke = new Mesh(puff, this.material(G.SMOKE_VERT, G.SMOKE_FRAG));
+    this.smoke.frustumCulled = false; this.smoke.renderOrder = 4;
+    this.scene.add(this.smoke);
 
     const ribbon = new InstancedBufferGeometry();
     const strip = new PlaneGeometry(1, 1, 40, 1);
@@ -276,6 +329,37 @@ export class World {
     this.scene.add(this.beams);
   }
 
+  /** Birds and boats. They carry no data; the birds drift to wherever the map last changed. */
+  private buildLife() {
+    const g = new InstancedBufferGeometry();
+    g.setAttribute('position', bird().attributes.position);
+    const flight = new Float32Array(BIRDS * 4);
+    for (let i = 0; i < BIRDS; i++) flight.set([i * 0.42 + (i % 3) * 0.13, 7 + (i % 4) * 1.7, 15 + (i % 3) * 1.4, 0.2 + (i % 2) * 0.025], i * 4);
+    g.setAttribute('aBird', new InstancedBufferAttribute(flight, 4));
+    g.instanceCount = BIRDS;
+    const birds = new Mesh(g, this.material(G.BIRD_VERT, G.BIRD_FRAG, { side: 2 }));
+    birds.frustumCulled = false; birds.renderOrder = 5;
+    this.scene.add(birds);
+
+    const hull = boat();
+    smoothNormals(hull);
+    this.boats = this.solid(hull, BOATS, 0.07, { CLEAR: '' });
+  }
+
+  private sailBoats() {
+    const m = new Matrix4(), turn = new Quaternion(), p = new Vector3(), size = new Vector3().setScalar(1.25), up = new Vector3(0, 1, 0);
+    const n = this.course.length;
+    for (let i = 0; i < BOATS; i++) {
+      const t = (this.clock * 0.22 + i * n / BOATS + i * 7) % n, a = Math.floor(t), f = t - a;
+      const [x0, z0] = this.course[a], [x1, z1] = this.course[(a + 1) % n], [x2, z2] = this.course[(a + 2) % n];
+      const dx = x1 - x0 + (x2 - x1 - (x1 - x0)) * f, dz = z1 - z0 + (z2 - z1 - (z1 - z0)) * f;
+      turn.setFromAxisAngle(up, -Math.atan2(dz, dx));
+      m.compose(p.set(x0 + (x1 - x0) * f, -1.05 + Math.sin(this.clock * 1.3 + i * 2) * 0.06, z0 + (z1 - z0) * f), turn, size);
+      this.boats.forEach(b => b.setMatrixAt(i, m));
+    }
+    this.boats.forEach(b => { b.instanceMatrix.needsUpdate = true; });
+  }
+
   /* --------------------------------------------------------------- labels */
 
   private buildLabels() {
@@ -284,7 +368,7 @@ export class World {
       if (!items.length || name === 'Other') return;
       const mid = (a: Float32Array) => items.map(k => a[k]).sort((p, q) => p - q)[items.length >> 1];
       const [q, r] = cellAt(mid(this.x), mid(this.z));
-      this.addLabel({ key: `region-${i}`, kind: 'region', text: name, item: this.at.get(`${q},${r}`) ?? items[0] });
+      this.addLabel({ key: `region-${i}`, kind: 'region', text: name, item: this.at.get(q, r) ?? items[0] });
     });
     this.map.giants.forEach(g => this.addLabel({ key: `giant-${g}`, kind: 'giant', text: this.map.names[g], item: g }));
   }
@@ -295,7 +379,7 @@ export class World {
     el.className = `map-label map-label--${label.kind}`;
     el.textContent = label.text;
     this.opt.labels.appendChild(el);
-    this.labelEls.set(label.key, { el, label });
+    this.labelEls.set(label.key, { el, label, w: 0, h: 0 });
   }
 
   private dropLabel(key: string) {
@@ -311,12 +395,13 @@ export class World {
     const busy = this.placeFade.size > 0;
     const all = [...this.labelEls.values()].sort((a, b) => rank[a.label.kind] - rank[b.label.kind]
       || this.map.likes[b.label.item] - this.map.likes[a.label.item]);
-    for (const { el, label } of all) {
+    // Measure new labels together, before anything is moved, so the page is laid out once.
+    for (const l of all) if (!l.w) { l.w = l.el.offsetWidth; l.h = l.el.offsetHeight; }
+    for (const { el, label, w, h } of all) {
       const i = label.item;
       const top = label.kind === 'giant' ? peakHeight(this.map.likes[i]) + 1.6
         : label.kind === 'beacon' ? -0.4 : label.kind === 'place' ? 8.6 : 2.5;
       v.set(this.x[i], (label.kind === 'giant' ? 0 : this.h[i]) + top, this.z[i]).project(this.camera);
-      const w = el.offsetWidth || label.text.length * 7, h = el.offsetHeight || 18;
       const py = (0.5 - v.y * 0.5) * this.H;
       let px = (v.x * 0.5 + 0.5) * this.W;
       // What the reader asked about stays readable at the edge; scenery does not need to.
@@ -338,7 +423,8 @@ export class World {
   /* ---------------------------------------------------------------- state */
 
   show(view: View) {
-    const lit = new Set(view.lit), places = new Map(view.places.map(p => [p.item, p]));
+    const lit = new Set(view.lit), stands = new Set([...view.lit, ...(view.out ?? [])]);
+    const places = new Map(view.places.map(p => [p.item, p]));
     const point = (m: Map<number, Fade>, keep: { has(k: number): boolean }, wait: number) => {
       for (const [k, f] of m) if (!keep.has(k)) { f.to = 0; f.wait = 0; }
       let i = 0;
@@ -348,8 +434,9 @@ export class World {
         m.set(k, { now: this.opt.still ? 1 : 0, to: 1, wait: wait + i++ * 0.07 });
       };
     };
-    const addBeacon = point(this.beaconFade, lit, 0);
-    lit.forEach(k => { addBeacon(k); this.addLabel({ key: `beacon-${k}`, kind: 'beacon', text: this.map.names[k], item: k }); });
+    const addFire = point(this.fireFade, lit, 0.2), addBeacon = point(this.beaconFade, stands, 0);
+    lit.forEach(addFire);
+    stands.forEach(k => { addBeacon(k); this.addLabel({ key: `beacon-${k}`, kind: 'beacon', text: this.map.names[k], item: k }); });
     const addPlace = point(this.placeFade, places, 0.75);
     places.forEach((_, k) => { addPlace(k); this.addLabel({ key: `place-${k}`, kind: 'place', text: this.map.names[k], item: k }); });
 
@@ -373,7 +460,7 @@ export class World {
 
   /** Finish every fade at once, for reduced motion. */
   private settle() {
-    for (const m of [this.beaconFade, this.placeFade, this.beamFade] as Array<Map<unknown, Fade>>)
+    for (const m of [this.beaconFade, this.fireFade, this.placeFade, this.beamFade] as Array<Map<unknown, Fade>>)
       for (const f of m.values()) f.now = f.to;
   }
 
@@ -394,6 +481,27 @@ export class World {
     if (now || this.opt.still) for (const g of [l.x, l.z, l.dist, l.yaw, l.tilt]) { g.x = g.to; g.v = 0; }
     this.wake();
   }
+
+  /** Come down out of the fog onto the map. Any input simply takes over from here. */
+  arrive() {
+    this.frameAll(true);
+    if (this.opt.still) return;
+    const l = this.look;
+    l.dist.x = l.dist.to * 1.45; l.tilt.x = 1.3; l.yaw.x = -0.5; this.haze.x = 1.9;
+    for (const g of [l.dist, l.tilt, l.yaw, this.haze]) { g.v = 0; g.time = 1.5; }
+    setTimeout(() => { for (const g of [l.dist, l.tilt, l.yaw, this.haze]) g.time = 0.45; }, 3200);
+    this.wake();
+  }
+
+  /** Fly down to one place, steep enough to look over any mountain in front of it. */
+  visit(item: number) {
+    this.look.tilt.to = 1.02;
+    this.moveTo(this.x[item], this.z[item] - 3.5, this.fit(30, 27));
+    this.setFocus(item);
+  }
+
+  /** Camera angle for a step of the story. */
+  angle(yaw: number, tilt: number) { this.look.yaw.to = yaw; this.look.tilt.to = tilt; this.wake(); }
 
   /** The whole map. */
   frameAll(now = false) {
@@ -430,7 +538,7 @@ export class World {
   private listen() {
     const c = this.canvas;
     const on = <K extends keyof HTMLElementEventMap>(t: EventTarget, k: K | string, f: (e: never) => void, o?: AddEventListenerOptions) => {
-      t.addEventListener(k, f as EventListener, o); this.cleanup.push(() => t.removeEventListener(k, f as EventListener, o));
+      t.addEventListener(k, f as EventListener, o);
     };
     let drag: { x: number; y: number; moved: number; id: number } | null = null;
     on(c, 'pointerdown', (e: PointerEvent) => { drag = { x: e.clientX, y: e.clientY, moved: 0, id: e.pointerId }; });
@@ -447,14 +555,22 @@ export class World {
         }
         return;
       }
-      if (e.pointerType === 'mouse') { const i = this.pick(e); c.style.cursor = i === null ? 'grab' : 'pointer'; this.opt.onHover(i, e.clientX, e.clientY); }
+      if (e.pointerType !== 'mouse') return;
+      const i = this.pick(e);
+      c.style.cursor = i === null ? 'grab' : 'pointer';
+      this.carry(e);
+      if (i !== this.hovered) { this.hovered = i; this.wake(); }
+      this.opt.onHover(i, e.clientX, e.clientY);
     });
     on(c, 'pointerup', (e: PointerEvent) => {
       if (drag && drag.moved <= 5) { const i = this.pick(e); if (i !== null) this.opt.onPick(i); }
       drag = null;
     });
     on(c, 'pointercancel', () => { drag = null; });
-    on(c, 'pointerleave', () => this.opt.onHover(null, 0, 0));
+    on(c, 'pointerleave', () => {
+      this.hovered = null; this.lantern.on.to = 0; this.wake();
+      this.opt.onHover(null, 0, 0);
+    });
     // Plain scrolling always scrolls the page. Pinch, or Ctrl with the wheel, zooms the map.
     on(c, 'wheel', (e: WheelEvent) => { if (e.ctrlKey) { e.preventDefault(); this.zoom(Math.exp(e.deltaY * 0.004)); } }, { passive: false });
     const size = new ResizeObserver(() => { this.resize(); this.wake(); });
@@ -463,7 +579,17 @@ export class World {
     seen.observe(c);
     on(c, 'webglcontextrestored', () => this.wake());
     on(document, 'visibilitychange', () => { if (!document.hidden) this.wake(); });
-    this.cleanup.push(() => size.disconnect(), () => seen.disconnect());
+  }
+
+  /** The pointer carries a lantern: fog thins where you look, so the land can be explored by hand. */
+  private carry(e: PointerEvent) {
+    const box = this.canvas.getBoundingClientRect(), ray = new Raycaster(), hit = new Vector3();
+    ray.setFromCamera(new Vector2((e.clientX - box.left) / box.width * 2 - 1, 1 - (e.clientY - box.top) / box.height * 2), this.camera);
+    const { x, z, on } = this.lantern;
+    if (!ray.ray.intersectPlane(new Plane(new Vector3(0, 1, 0), -1), hit)) { on.to = 0; return; }
+    if (on.x < 0.05) { x.x = hit.x; z.x = hit.z; }
+    x.to = hit.x; z.to = hit.z; on.to = 1;
+    this.wake();
   }
 
   /** The game under the pointer: a mountain if one is in the way, else the tile. */
@@ -486,7 +612,7 @@ export class World {
     if (best !== null) return best;
     if (!ray.ray.intersectPlane(new Plane(new Vector3(0, 1, 0), -1.2), hit)) return null;
     const [q, r] = cellAt(hit.x, hit.z);
-    return this.at.get(`${q},${r}`) ?? null;
+    return this.at.get(q, r) ?? null;
   }
 
   /* --------------------------------------------------------------- frames */
@@ -495,6 +621,7 @@ export class World {
     const { clientWidth: w, clientHeight: h } = this.canvas;
     if (!w || !h) return;
     this.W = w; this.H = h;
+    this.labelEls.forEach(l => { l.w = 0; });                       // type sizes follow the screen
     const dpr = Math.min(devicePixelRatio || 1, w < 700 ? 1.75 : 2);
     this.renderer.setPixelRatio(dpr);
     this.renderer.setSize(w, h, false);
@@ -510,7 +637,7 @@ export class World {
   private wake(seconds = 0.3) {
     this.dirty = true;
     this.busyUntil = Math.max(this.busyUntil, performance.now() + seconds * 1000);
-    if (!this.raf && this.visible && !document.hidden) { this.last = performance.now(); this.raf = requestAnimationFrame(this.frame); }
+    if (this.built && !this.raf && this.visible && !document.hidden) { this.last = performance.now(); this.raf = requestAnimationFrame(this.frame); }
   }
 
   private frame = (now: number) => {
@@ -519,19 +646,24 @@ export class World {
     const moving = this.dirty || now < this.busyUntil;
     // Drifting fog alone needs only 30 frames a second.
     if (!moving && gap < 0.03) { this.raf = requestAnimationFrame(this.frame); return; }
-    const dt = Math.min(gap, 0.05);
+    // A frame can be stamped just before the call that asked for it.
+    const dt = Math.min(Math.max(gap, 0), 0.05);
     this.last = now;
     this.dirty = false;
     const drift = this.ambient && !this.opt.still;
     if (drift) this.clock += dt;
 
     let busy = false;
-    for (const g of Object.values(this.look)) busy = g.step(dt) || busy;
+    for (const g of [...Object.values(this.look), ...Object.values(this.lantern), this.haze]) busy = g.step(dt) || busy;
+    if (drift || busy) { this.flock.x.step(dt); this.flock.z.step(dt); }
     busy = this.advance(dt) || busy;
     this.aim();
     this.opt.onTurn?.(this.look.yaw.x);
     this.writeActors();
     if (busy || this.clock === 0) this.writeFog();
+    if (drift || this.clock === 0) this.sailBoats();
+    this.uniforms.uFlock.value.set(this.flock.x.x, 0, this.flock.z.x);
+    this.uniforms.uFog.value = this.haze.x;
     this.uniforms.uTime.value = this.clock;
     this.renderer.render(this.scene, this.camera);
     this.layLabels();
@@ -548,10 +680,45 @@ export class World {
         if (f.now === 0 && f.to === 0) { m.delete(k); gone?.(k); }
       }
     };
+    run(this.fireFade, 0.45);
     run(this.beaconFade, 0.45, k => this.dropLabel(`beacon-${k}`));
     run(this.beamFade, 0.6);
-    run(this.placeFade, 0.7, k => { this.dropLabel(`place-${k}`); this.lift.setX(k, 0); });
+    for (const [k, f] of this.placeFade) if (f.to === 1 && f.now === 0 && f.wait <= dt && !this.opt.still) {
+      this.ripples.push({ item: k, age: -0.25 });
+      this.flock.x.to = this.x[k]; this.flock.z.to = this.z[k];
+    }
+    run(this.placeFade, 0.7, k => this.dropLabel(`place-${k}`));
+    for (const r of this.ripples) r.age += dt;
+    this.ripples = this.ripples.filter(r => r.age < 1.3);
+    if (this.ripples.length) busy = true;
+    // The tile under the pointer steps up; the one it left settles back.
+    if (this.hovered !== null && !this.raised.has(this.hovered)) this.raised.set(this.hovered, 0);
+    for (const [k, v] of this.raised) {
+      const to = k === this.hovered ? 1 : 0, next = to > v ? Math.min(1, v + dt / 0.12) : Math.max(0, v - dt / 0.3);
+      if (next !== v) busy = true;
+      if (next === 0 && to === 0) this.raised.delete(k); else this.raised.set(k, next);
+    }
     return busy;
+  }
+
+  /** Every reason a tile can stand higher than its data says: a place risen, a ripple, the pointer. */
+  private writeLift() {
+    for (const k of this.lifted) this.lift.setX(k, 0);
+    this.lifted.clear();
+    const add = (k: number, v: number) => { this.lift.setX(k, this.lift.getX(k) + v); this.lifted.add(k); };
+    for (const [k, f] of this.placeFade) if (!this.giants.has(k)) add(k, ease(f.now) * 3.4);
+    for (const [k, v] of this.raised) if (!this.giants.has(k)) add(k, ease(v) * 0.9);
+    const R = 8;
+    for (const { item, age } of this.ripples) {
+      if (age < 0) continue;
+      const q0 = this.map.q[item], r0 = this.map.r[item];
+      for (let dq = -R; dq <= R; dq++) for (let dr = Math.max(-R, -dq - R); dr <= Math.min(R, -dq + R); dr++) {
+        const k = this.at.get(q0 + dq, r0 + dr), d = (Math.abs(dq) + Math.abs(dr) + Math.abs(dq + dr)) / 2;
+        const phase = (age * 10 - d) / 2.4;
+        if (k !== undefined && d > 0 && phase > 0 && phase < 1) add(k, Math.sin(phase * Math.PI) * 0.85 * (1 - d / (R + 1)));
+      }
+    }
+    this.lift.needsUpdate = true;
   }
 
   private writeActors() {
@@ -565,18 +732,24 @@ export class World {
       top.set(k, base + FIRE + 0.7);
       this.stands.setMatrixAt(n, m.compose(p.set(this.x[k], base, this.z[k]), turn.identity(), one));
       show.setX(n, ease(f.now));
-      this.flames.setXYZW(n, this.x[k], base + FIRE - 0.35, this.z[k], ease(f.now) * (this.focus === k ? 1.3 : 1));
+      const burn = this.fireFade.get(k)?.now ?? 0;
+      this.flames.setXYZW(n, this.x[k], base + FIRE - 0.35, this.z[k], ease(burn) * (this.focus === k ? 1.3 : 1));
+      for (let j = 0; j < PUFFS; j++) {
+        this.puffs.setXYZW(n * PUFFS + j, this.x[k], base + FIRE, this.z[k], j / PUFFS);
+        this.puffLevel.setX(n * PUFFS + j, f.now < 0.6 || this.opt.still ? 0 : burn > 0.5 ? 1 : 2);
+      }
       n++;
     }
     this.stands.count = n;
-    ((this.scene.children.find(o => o.renderOrder === 3) as Mesh).geometry as InstancedBufferGeometry).instanceCount = n;
+    (this.fire.geometry as InstancedBufferGeometry).instanceCount = n;
+    (this.smoke.geometry as InstancedBufferGeometry).instanceCount = n * PUFFS;
+    this.puffs.needsUpdate = this.puffLevel.needsUpdate = true;
     this.stands.instanceMatrix.needsUpdate = show.needsUpdate = this.flames.needsUpdate = true;
 
     const shown = this.pins[0].geometry.attributes.aShow as InstancedBufferAttribute;
     n = 0;
     for (const [k, f] of this.placeFade) {
       const giant = this.giants.has(k), rise = ease(f.now);
-      if (!giant) this.lift.setX(k, rise * 3.4);
       if (n === MAX_PLACES) continue;
       const base = giant ? peakHeight(this.map.likes[k]) + 1 : this.h[k] + rise * 3.4 + 0.9;
       const bob = this.opt.still ? 0 : Math.sin(this.clock * 1.6 + k) * 0.16;
@@ -589,7 +762,8 @@ export class World {
     }
     one.setScalar(1);
     this.pins.forEach(mesh => { mesh.count = n; mesh.instanceMatrix.needsUpdate = true; });
-    shown.needsUpdate = this.lift.needsUpdate = true;
+    shown.needsUpdate = true;
+    this.writeLift();
 
     n = 0;
     for (const f of this.beamFade.values()) {
@@ -611,29 +785,30 @@ export class World {
     const { data, w, h, tex } = this.vis;
     const { x: x0, y: z0, z: W, w: H } = this.bounds;
     data.fill(0);
-    const part = (k: number, r: number, strength: number) => {
-      const cx = (this.x[k] - x0) / W * w, cz = (this.z[k] - z0) / H * h, rx = r / W * w, rz = r / H * h;
+    const clear = (x: number, z: number, r: number, strength: number) => {
+      const cx = (x - x0) / W * w, cz = (z - z0) / H * h, rx = r / W * w, rz = r / H * h;
       for (let j = Math.max(0, Math.floor(cz - rz)); j <= Math.min(h - 1, cz + rz); j++)
         for (let i = Math.max(0, Math.floor(cx - rx)); i <= Math.min(w - 1, cx + rx); i++) {
           const d = Math.hypot((i + 0.5 - cx) / rx, (j + 0.5 - cz) / rz);
           if (d < 1) { const v = Math.min(1, (1 - d) * 2.1) * strength * 255; if (v > data[j * w + i]) data[j * w + i] = v; }
         }
     };
-    for (const [k, f] of this.beaconFade) part(k, CLEAR, ease(f.now));
+    const part = (k: number, r: number, strength: number) => clear(this.x[k], this.z[k], r, strength);
+    if (this.lantern.on.x > 0.02) clear(this.lantern.x.x, this.lantern.z.x, 8, this.lantern.on.x * 0.8);
+    for (const [k, f] of this.fireFade) part(k, CLEAR, ease(f.now));
     for (const [k, f] of this.placeFade) if (!this.giants.has(k)) part(k, CLEAR, ease(f.now));
     tex.needsUpdate = true;
   }
 
+  /** Hand the map to another page. It keeps its scene and its place. */
+  bind(opt: Options) { this.opt = opt; this.ambient = true; this.wake(); }
+
+  /** Clear the table when a page lets go of it. */
+  rest() {
+    this.hovered = null; this.lantern.on.to = 0;
+    this.show({ lit: [], places: [] });
+  }
+
   /** For tests and the speed check. */
   stats() { return { ...this.renderer.info.render, geometries: this.renderer.info.memory.geometries }; }
-
-  destroy() {
-    cancelAnimationFrame(this.raf);
-    this.cleanup.forEach(f => f());
-    this.labelEls.forEach(({ el }) => el.remove());
-    this.scene.traverse(o => { if (o instanceof Mesh) { o.geometry.dispose(); (o.material as ShaderMaterial).dispose(); } });
-    this.vis.tex.dispose(); this.uniforms.uShore.value.dispose();
-    this.renderer.dispose();
-  }
 }
-

@@ -22,8 +22,3 @@ export function change(name: string, on: boolean, before: Rec[], after: Rec[]): 
   if (!gone.length) return `${lead}, the same places stay. Your other games hold them up.`;
   return `${lead}, ${list(gone)} ${gone.length > 1 ? 'sink' : 'sinks'} back and ${list(come)} ${come.length > 1 ? 'rise' : 'rises'}.`;
 }
-
-export function price(p: Rec['price']): string {
-  if (typeof p === 'number') return p === 0 ? 'Free' : `$${p.toFixed(2)}`;
-  return p && /free/i.test(p) ? 'Free' : '';
-}
