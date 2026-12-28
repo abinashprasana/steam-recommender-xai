@@ -6,13 +6,20 @@
 
 ![A printed relief map in fog, with lit beacons and beams crossing between mountains](frontend/public/share.jpg)
 
-[![Python](https://img.shields.io/badge/Python-3.11+-3776AB?style=for-the-badge&logo=python&logoColor=white)](https://python.org)
-[![PyTorch](https://img.shields.io/badge/BPR-From%20Scratch-EE4C2C?style=for-the-badge&logo=pytorch&logoColor=white)](https://pytorch.org)
+[![Live demo](https://img.shields.io/badge/Live%20demo-Open%20the%20map-e2401c?style=for-the-badge&logo=vercel&logoColor=white)](https://steam-recommender-xai-eta.vercel.app/)
+[![Checks](https://img.shields.io/github/actions/workflow/status/abinashprasana/steam-recommender-xai/checks.yml?style=for-the-badge&branch=main&label=Checks&logo=githubactions&logoColor=white)](https://github.com/abinashprasana/steam-recommender-xai/actions/workflows/checks.yml)
+[![Tests](https://img.shields.io/badge/Tests-105%20passing-2ea44f?style=for-the-badge)](https://github.com/abinashprasana/steam-recommender-xai/tree/main/tests)
+[![Explanations](https://img.shields.io/badge/Explanations-95%25%20survive%20retraining-b8321a?style=for-the-badge)](https://steam-recommender-xai-eta.vercel.app/evidence)
+
+[![Python](https://img.shields.io/badge/Python-3.11+-3776AB?style=for-the-badge&logo=python&logoColor=white)](https://www.python.org)
 [![Flask](https://img.shields.io/badge/API-Flask-000000?style=for-the-badge&logo=flask&logoColor=white)](https://flask.palletsprojects.com)
-[![TypeScript](https://img.shields.io/badge/UI-Vite%20%2B%20TypeScript-3178C6?style=for-the-badge&logo=typescript&logoColor=white)](https://vitejs.dev)
-[![Explanations](https://img.shields.io/badge/Explanations-95%25%20survive%20retraining-f0a868?style=for-the-badge)](.)
-[![Tests](https://img.shields.io/badge/Tests-105%20passing-2ea44f?style=for-the-badge)](.)
-[![Deployment](https://img.shields.io/badge/Deployment-Vercel-000000?style=for-the-badge&logo=vercel&logoColor=white)](https://steam-recommender-xai-eta.vercel.app/)
+[![NumPy](https://img.shields.io/badge/Live%20model-EASE%20in%20NumPy-013243?style=for-the-badge&logo=numpy&logoColor=white)](https://numpy.org)
+[![PyTorch](https://img.shields.io/badge/BPR-From%20scratch-EE4C2C?style=for-the-badge&logo=pytorch&logoColor=white)](https://pytorch.org)
+
+[![TypeScript](https://img.shields.io/badge/UI-TypeScript-3178C6?style=for-the-badge&logo=typescript&logoColor=white)](https://www.typescriptlang.org)
+[![three.js](https://img.shields.io/badge/3D%20map-three.js-000000?style=for-the-badge&logo=threedotjs&logoColor=white)](https://threejs.org)
+[![Vite](https://img.shields.io/badge/Build-Vite-646CFF?style=for-the-badge&logo=vite&logoColor=white)](https://vite.dev)
+[![Playwright](https://img.shields.io/badge/Browser%20tests-Playwright-2EAD33?style=for-the-badge)](https://playwright.dev)
 
 <br/>
 
