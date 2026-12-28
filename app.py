@@ -5,6 +5,7 @@ core/serving.py.
 """
 import gzip
 import hashlib
+import mimetypes
 import os
 import threading
 
@@ -24,6 +25,10 @@ ARTIFACTS = os.path.join(ROOT, 'artifacts')
 MAX_RECOMMENDATIONS = 20
 MAX_PICKS = 50
 COMPRESSIBLE = {'application/json', 'application/javascript', 'text/javascript', 'image/svg+xml'}
+
+# Python only knows .webp from 3.13, and .woff2 not at all.
+mimetypes.add_type('image/webp', '.webp')
+mimetypes.add_type('font/woff2', '.woff2')
 
 app = Flask(__name__, static_folder=None)
 app.config['MAX_CONTENT_LENGTH'] = 16 * 1024

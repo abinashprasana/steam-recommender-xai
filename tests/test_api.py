@@ -169,6 +169,13 @@ def test_text_is_compressed_and_revalidated(client):
     assert again.status_code == 304 and not again.data
 
 
+def test_images_and_fonts_are_labelled_on_every_python(client, tmp_path, monkeypatch):
+    monkeypatch.setattr(webapp, 'DIST_DIR', str(tmp_path))
+    for name, kind in (('a.webp', 'image/webp'), ('a.woff2', 'font/woff2')):
+        (tmp_path / name).write_bytes(b'x')
+        assert client.get('/' + name).mimetype == kind
+
+
 def test_paths_cannot_leave_the_static_folders(client):
     for path in ('/static/../app.py', '/static/%2e%2e/app.py', '/..%2fapp.py', '/..%5capp.py'):
         assert b'load_model' not in client.get(path).data

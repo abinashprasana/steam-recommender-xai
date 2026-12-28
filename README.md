@@ -11,7 +11,7 @@
 [![Flask](https://img.shields.io/badge/API-Flask-000000?style=for-the-badge&logo=flask&logoColor=white)](https://flask.palletsprojects.com)
 [![TypeScript](https://img.shields.io/badge/UI-Vite%20%2B%20TypeScript-3178C6?style=for-the-badge&logo=typescript&logoColor=white)](https://vitejs.dev)
 [![Explanations](https://img.shields.io/badge/Explanations-95%25%20survive%20retraining-f0a868?style=for-the-badge)](.)
-[![Tests](https://img.shields.io/badge/Tests-104%20passing-2ea44f?style=for-the-badge)](.)
+[![Tests](https://img.shields.io/badge/Tests-105%20passing-2ea44f?style=for-the-badge)](.)
 [![Deployment](https://img.shields.io/badge/Deployment-Vercel-000000?style=for-the-badge&logo=vercel&logoColor=white)](https://steam-recommender-xai-eta.vercel.app/)
 
 <br/>
@@ -93,7 +93,7 @@ The scene is three.js with everything repeated drawn in one call, 28 draw calls 
 
 |  | 🏆 Best NDCG@10 | 🔍 Explanations that survive retraining | ⚡ Recommend + explain | 🎮 Games | 👥 Players | ✅ Tests |
 |:---:|:---:|:---:|:---:|:---:|:---:|:---:|
-| **Value** | **0.1619** | **94.7% ±3.6%** | **7 ms** | **2,610** | **5,794** | **104** |
+| **Value** | **0.1619** | **94.7% ±3.6%** | **7 ms** | **2,610** | **5,794** | **105** |
 
 *EASE with a small popularity boost, random split. Popularity alone scores 0.1562. Response time is the median on a laptop.*
 
